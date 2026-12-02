@@ -4,6 +4,16 @@ const notificationCache = require("../services/notification-cache");
 
 const DEFAULT_LIMIT = 10;
 
+const verifyServiceToken = (req) => {
+  const serviceToken =
+    req.headers["x-service-token"] ||
+    req.headers["authorization"]?.replace(/^Bearer\s+/i, "") ||
+    req.body?.serviceToken;
+
+  const { POLYGON_TRIGGER_SECRET } = require("../constants/notification-secrets");
+  return !POLYGON_TRIGGER_SECRET || serviceToken === POLYGON_TRIGGER_SECRET;
+};
+
 /**
  * GET /polygon/api/notification?limit=10&offset=0
  * Fetch user notifications page by page (no total cap) and the unread count.
@@ -138,15 +148,7 @@ exports.savePushToken = asyncHandler(async (req, res) => {
  * Delivers via WebSocket (0 polling) and Firebase/Expo Push.
  */
 exports.triggerNotification = asyncHandler(async (req, res) => {
-  const serviceToken =
-    req.headers["x-service-token"] ||
-    req.headers["authorization"]?.replace(/^Bearer\s+/i, "") ||
-    req.body?.serviceToken;
-
-  const { POLYGON_TRIGGER_SECRET } = require("../constants/notification-secrets");
-  const expectedSecret = POLYGON_TRIGGER_SECRET;
-
-  if (expectedSecret && serviceToken !== expectedSecret) {
+  if (!verifyServiceToken(req)) {
     return res.status(401).json({
       status: false,
       message: "Unauthorized: Invalid service token for notification trigger",
@@ -282,5 +284,32 @@ exports.triggerNotification = asyncHandler(async (req, res) => {
       socketDelivered: true,
       notification: notifResult,
     },
+  });
+});
+
+/**
+ * POST /polygon/api/notification/sync-scheduled
+ * Syncs recent unread DB-event notifications and dispatches Socket.IO + Push.
+ * Can also be invoked by external/Vercel cron jobs at 08:05, 08:07, 18:05, 18:07, 19:05, 19:07, 21:35, 21:37 IST.
+ */
+exports.syncScheduledNotifications = asyncHandler(async (req, res) => {
+  if (!verifyServiceToken(req)) {
+    return res.status(401).json({
+      status: false,
+      message: "Unauthorized: Invalid service token for scheduled notification sync",
+    });
+  }
+
+  const lookbackMinutes = Math.max(1, parseInt(req.body?.lookbackMinutes || req.query?.lookbackMinutes, 10) || 15);
+  const { syncScheduledNotifications } = require("../services/scheduled-notification-watcher");
+  const result = await syncScheduledNotifications({
+    lookbackMinutes,
+    triggerSource: "api",
+  });
+
+  return res.status(200).json({
+    status: true,
+    message: "Scheduled notification sync completed",
+    data: result,
   });
 });

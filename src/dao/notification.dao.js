@@ -1,5 +1,6 @@
 const db = require("../startup/database");
 const { emitNotificationToUser, emitUnreadCountToUser } = require("../socket/socket");
+const notificationCache = require("../services/notification-cache");
 
 /**
  * Builds the "effective" return reason and fixes the message text.
@@ -34,6 +35,22 @@ const buildRoleFilter = (buyerType) => {
   return isWholesale
     ? "AND LOWER(n.Title) NOT LIKE '%package finalization review%' AND LOWER(n.Title) NOT LIKE '%package review%'"
     : "";
+};
+
+const formatNotificationRow = (row) => {
+  const { message, effectiveReason } = formatNotificationMessage(
+    row.message,
+    row.returnReason,
+    row.returnNote
+  );
+  return {
+    ...row,
+    // always send real numbers so the app can trust these flags
+    isFinalized: Number(row.isFinalized) === 1 ? 1 : 0,
+    isConfirmed: Number(row.isConfirmed) === 1 ? 1 : 0,
+    returnReason: effectiveReason || row.returnReason,
+    message,
+  };
 };
 
 /**
@@ -79,23 +96,7 @@ exports.getUserNotificationsDao = (userId, limit = 50, offset = 0, buyerType = "
         return reject(err);
       }
 
-      const formatted = (results || []).map((row) => {
-        const { message, effectiveReason } = formatNotificationMessage(
-          row.message,
-          row.returnReason,
-          row.returnNote
-        );
-        return {
-          ...row,
-          // always send real numbers so the app can trust these flags
-          isFinalized: Number(row.isFinalized) === 1 ? 1 : 0,
-          isConfirmed: Number(row.isConfirmed) === 1 ? 1 : 0,
-          returnReason: effectiveReason || row.returnReason,
-          message,
-        };
-      });
-
-      resolve(formatted);
+      resolve((results || []).map(formatNotificationRow));
     });
   });
 };
@@ -208,6 +209,7 @@ exports.createNotificationDao = (arg1, arg2, arg3) => {
       }
 
       const newId = result.insertId;
+      notificationCache.markNotificationDispatched(newId);
 
       // Query complete notification with order details to emit via socket
       const fetchSql = `
@@ -243,16 +245,7 @@ exports.createNotificationDao = (arg1, arg2, arg3) => {
           return resolve({ id: newId, orderId, title, message, isRead: 0 });
         }
 
-        const notifData = rows[0];
-        const { message: fixedMessage, effectiveReason } = formatNotificationMessage(
-          notifData.message,
-          notifData.returnReason,
-          notifData.returnNote
-        );
-        notifData.message = fixedMessage;
-        if (effectiveReason) notifData.returnReason = effectiveReason;
-        notifData.isFinalized = Number(notifData.isFinalized) === 1 ? 1 : 0;
-        notifData.isConfirmed = Number(notifData.isConfirmed) === 1 ? 1 : 0;
+        const notifData = formatNotificationRow(rows[0]);
 
         // Emit in real-time via Socket.IO
         if (notifData.userId) {
@@ -262,7 +255,6 @@ exports.createNotificationDao = (arg1, arg2, arg3) => {
 
             // Sync with in-memory node-cache
             try {
-              const notificationCache = require("../services/notification-cache");
               notificationCache.setUnreadCount(notifData.userId, unreadCount);
             } catch (_) { }
 
@@ -496,10 +488,69 @@ exports.getLatestProcessOrderForUserDao = (userId) => {
       LIMIT 1
     `;
     db.collectionofficer.query(sql, [userId], (err, rows) => {
-      if (!err && rows && rows.length > 0) {
+      if (err) return resolve(null);
+      if (rows && rows.length > 0) {
         return resolve(rows[0]);
       }
       resolve(null);
+    });
+  });
+};
+
+/**
+ * Fetch recent unread notifications created within the given lookback window (in minutes).
+ * Used by the scheduled DB-event watcher to deliver notifications inserted directly by SQL events.
+ */
+exports.getRecentUnreadNotificationsDao = (lookbackMinutes = 15) => {
+  return new Promise((resolve, reject) => {
+    const safeMinutes = Math.max(1, parseInt(lookbackMinutes, 10) || 15);
+
+    const sql = `
+      SELECT
+        n.id,
+        n.orderId AS processOrderId,
+        n.Title AS title,
+        n.message,
+        n.isRead,
+        n.createdAt,
+        po.invNo,
+        po.orderId,
+        po.amount,
+        po.sheduleDate,
+        po.status AS orderStatus,
+        po.isFinalized,
+        po.isConfirmed,
+        o.userId,
+        o.delivaryMethod,
+        COALESCE(mu.buyerType, 'Retail') AS buyerType,
+        rr.rsnEnglish AS returnReason,
+        dro.note AS returnNote
+      FROM ordernotfication n
+      JOIN processorders po ON n.orderId = po.id
+      JOIN orders o ON po.orderId = o.id
+      LEFT JOIN marketplaceusers mu ON o.userId = mu.id
+      LEFT JOIN driverorders do_item ON do_item.orderId = po.id
+      LEFT JOIN driverreturnorders dro ON dro.drvOrderId = do_item.id
+      LEFT JOIN returnreason rr ON rr.id = dro.returnReasonId
+      WHERE n.isRead = 0
+        AND n.createdAt >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
+        AND (
+          LOWER(COALESCE(mu.buyerType, 'Retail')) != 'wholesale'
+          OR (
+            LOWER(n.Title) NOT LIKE '%package finalization review%'
+            AND LOWER(n.Title) NOT LIKE '%package review%'
+          )
+        )
+      ORDER BY n.id ASC
+    `;
+
+    db.collectionofficer.query(sql, [safeMinutes], (err, results) => {
+      if (err) {
+        console.error("❌ Error fetching recent unread notifications:", err);
+        return reject(err);
+      }
+
+      resolve((results || []).map(formatNotificationRow));
     });
   });
 };

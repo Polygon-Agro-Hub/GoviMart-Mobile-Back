@@ -118,6 +118,10 @@ const initSocket = (httpServer) => {
   // Start real-time DB change watcher to detect changes made directly in DB (e.g. via Admin Panel)
   startDbChangeWatcher();
 
+  // Start scheduled DB-event notification watcher (+5m check and +7m safety retry in Asia/Colombo)
+  const { startScheduledNotificationWatcher } = require("../services/scheduled-notification-watcher");
+  startScheduledNotificationWatcher();
+
   return io;
 };
 
