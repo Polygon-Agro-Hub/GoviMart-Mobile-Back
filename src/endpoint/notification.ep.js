@@ -5,13 +5,20 @@ const notificationCache = require("../services/notification-cache");
 const DEFAULT_LIMIT = 10;
 
 const verifyServiceToken = (req) => {
-  const serviceToken =
-    req.headers["x-service-token"] ||
-    req.headers["authorization"]?.replace(/^Bearer\s+/i, "") ||
-    req.body?.serviceToken;
+  const bearerToken = req.headers["authorization"]?.replace(/^Bearer\s+/i, "");
+  const serviceToken = req.headers["x-service-token"] || bearerToken || req.body?.serviceToken;
 
   const { POLYGON_TRIGGER_SECRET } = require("../constants/notification-secrets");
-  return !POLYGON_TRIGGER_SECRET || serviceToken === POLYGON_TRIGGER_SECRET;
+  if (!POLYGON_TRIGGER_SECRET || serviceToken === POLYGON_TRIGGER_SECRET) {
+    return true;
+  }
+
+  // Also allow Vercel Cron Bearer CRON_SECRET when configured
+  if (process.env.CRON_SECRET && bearerToken === process.env.CRON_SECRET) {
+    return true;
+  }
+
+  return false;
 };
 
 /**
@@ -300,7 +307,7 @@ exports.syncScheduledNotifications = asyncHandler(async (req, res) => {
     });
   }
 
-  const lookbackMinutes = Math.max(1, parseInt(req.body?.lookbackMinutes || req.query?.lookbackMinutes, 10) || 15);
+  const lookbackMinutes = Math.max(1, parseInt(req.body?.lookbackMinutes || req.query?.lookbackMinutes, 10) || 30);
   const { syncScheduledNotifications } = require("../services/scheduled-notification-watcher");
   const result = await syncScheduledNotifications({
     lookbackMinutes,

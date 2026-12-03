@@ -1,6 +1,7 @@
 const db = require("../startup/database");
 const { getRemainingPackingTarget } = require("./packing-target.dao");
 const { markNotificationDispatched } = require("../services/notification-cache");
+const { recordDispatchedNotificationDao } = require("./notification.dao");
 
 // ============================================================================
 // NOTES
@@ -1749,6 +1750,7 @@ exports.cancelOrderDao = async ({ orderId, processOrderId, userId }) => {
             );
             if (notifInsertRes?.insertId) {
                 markNotificationDispatched(notifInsertRes.insertId);
+                recordDispatchedNotificationDao(notifInsertRes.insertId).catch(() => {});
             }
         } catch (notifErr) {
             console.error("❌ Error inserting ordernotfication on cancel:", notifErr);
@@ -2391,6 +2393,7 @@ exports.cancelOrderBeforeConfirmDao = async ({
             );
             if (notifInsertRes?.insertId) {
                 markNotificationDispatched(notifInsertRes.insertId);
+                recordDispatchedNotificationDao(notifInsertRes.insertId).catch(() => {});
             }
         } catch (notifErr) {
             console.error("❌ Error inserting ordernotfication on cancel:", notifErr);

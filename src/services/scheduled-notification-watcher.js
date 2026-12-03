@@ -70,15 +70,23 @@ async function deliverUserNotifications(userId, userNotifications, socketApi) {
     console.warn(`⚠️ [ScheduledNotif] Failed unread count query for user ${userId}:`, countErr.message);
   }
 
+  let sentForUser = 0;
+
   for (const notif of userNotifications) {
+    // Atomically claim in DB so parallel Vercel containers or retries never duplicate pushes
+    const claimed = await notificationDao.claimUndispatchedNotificationDao(notif.id);
+    notificationCache.markNotificationDispatched(notif.id);
+
+    if (!claimed) {
+      continue;
+    }
+
+    sentForUser += 1;
     const payload = {
       ...notif,
       unreadCount,
     };
     delete payload.buyerType;
-
-    // Mark dispatched before async I/O so an overlapping retry won't duplicate it
-    notificationCache.markNotificationDispatched(notif.id);
 
     try {
       socketApi.emitNotificationToUser(userId, payload);
@@ -101,9 +109,13 @@ async function deliverUserNotifications(userId, userNotifications, socketApi) {
     }
   }
 
-  try {
-    socketApi.emitUnreadCountToUser(userId, unreadCount);
-  } catch (_) { }
+  if (sentForUser > 0) {
+    try {
+      socketApi.emitUnreadCountToUser(userId, unreadCount);
+    } catch (_) { }
+  }
+
+  return sentForUser;
 }
 
 /**
@@ -145,21 +157,34 @@ async function syncScheduledNotifications({
     const socketApi = require("../socket/socket");
     const userEntries = Array.from(byUser.entries());
 
+    let totalDispatched = 0;
+    let affectedUsers = 0;
+
     for (let i = 0; i < userEntries.length; i += USER_BATCH_SIZE) {
       const batch = userEntries.slice(i, i + USER_BATCH_SIZE);
-      await Promise.all(
+      const counts = await Promise.all(
         batch.map(([userId, items]) => deliverUserNotifications(userId, items, socketApi))
       );
+      for (const sent of counts) {
+        if (sent > 0) {
+          totalDispatched += sent;
+          affectedUsers += 1;
+        }
+      }
+    }
+
+    if (totalDispatched > 0) {
+      notificationDao.pruneDispatchLogDao(7).catch(() => {});
     }
 
     console.log(
-      `📢 [ScheduledNotif] [${label}] Dispatched ${pendingRows.length} DB notification(s) to ${userEntries.length} user(s).`
+      `📢 [ScheduledNotif] [${label}] Dispatched ${totalDispatched} DB notification(s) to ${affectedUsers} user(s).`
     );
 
     return {
       totalChecked: recentRows.length,
-      dispatchedCount: pendingRows.length,
-      affectedUsers: userEntries.length,
+      dispatchedCount: totalDispatched,
+      affectedUsers,
     };
   } catch (err) {
     console.error(`❌ [ScheduledNotif] [${label}] Sync failed:`, err.message);
