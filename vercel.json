@@ -1,10 +1,53 @@
 {
   "version": 2,
   "fluid": true,
+  "functions": {
+    "api/index.js": {
+      "maxDuration": 60
+    }
+  },
   "rewrites": [
     {
       "source": "/(.*)",
       "destination": "/api"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/polygon/api/notification/sync-scheduled?lookbackMinutes=30&serviceToken=poly_sec_trg_89b21f92c3a504d6a7e0892",
+      "schedule": "35 2 * * *"
+    },
+    {
+      "path": "/polygon/api/notification/sync-scheduled?lookbackMinutes=30&serviceToken=poly_sec_trg_89b21f92c3a504d6a7e0892",
+      "schedule": "37 2 * * *"
+    },
+    {
+      "path": "/polygon/api/notification/sync-scheduled?lookbackMinutes=30&serviceToken=poly_sec_trg_89b21f92c3a504d6a7e0892",
+      "schedule": "35 12 * * *"
+    },
+    {
+      "path": "/polygon/api/notification/sync-scheduled?lookbackMinutes=30&serviceToken=poly_sec_trg_89b21f92c3a504d6a7e0892",
+      "schedule": "37 12 * * *"
+    },
+    {
+      "path": "/polygon/api/notification/sync-scheduled?lookbackMinutes=30&serviceToken=poly_sec_trg_89b21f92c3a504d6a7e0892",
+      "schedule": "35 13 * * *"
+    },
+    {
+      "path": "/polygon/api/notification/sync-scheduled?lookbackMinutes=30&serviceToken=poly_sec_trg_89b21f92c3a504d6a7e0892",
+      "schedule": "37 13 * * *"
+    },
+    {
+      "path": "/polygon/api/notification/sync-scheduled?lookbackMinutes=30&serviceToken=poly_sec_trg_89b21f92c3a504d6a7e0892",
+      "schedule": "05 16 * * *"
+    },
+    {
+      "path": "/polygon/api/notification/sync-scheduled?lookbackMinutes=30&serviceToken=poly_sec_trg_89b21f92c3a504d6a7e0892",
+      "schedule": "07 16 * * *"
+    },
+    {
+      "path": "/polygon/api/notification/sync-scheduled?lookbackMinutes=30&serviceToken=poly_sec_trg_89b21f92c3a504d6a7e0892",
+      "schedule": "15 8 * * *"
     }
   ]
 }
