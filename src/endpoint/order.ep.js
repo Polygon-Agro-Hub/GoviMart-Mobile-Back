@@ -821,7 +821,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
                             Number(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
                         const couponErr = new Error(
                             packageOnlyCoupon
-                                ? `This coupon is valid only for packages in your order. A minimum package total of Rs. ${formatPrice(couponData.priceLimit)} is required.`
+                                ? `This coupon is valid only for packages in your order. A minimum package total of Rs. ${fmt(couponRow.priceLimit)} is required.`
                                 : `This coupon is valid for minimum purchase of Rs. ${fmt(couponRow.priceLimit)}`,
                         );
                         couponErr.code = "COUPON_INVALID";
@@ -831,6 +831,22 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     resolvedCouponId = couponRow.id;
                     resolvedCouponType = couponRow.type || couponType || null;
                     resolvedCouponCategory = couponRow.category || "Promos";
+
+                    // Claim voucher slot upfront while holding the FOR UPDATE row lock
+                    if (
+                        resolvedCouponId &&
+                        String(resolvedCouponCategory || "").toLowerCase() === "vouchers"
+                    ) {
+                        const incRes = await RetailOrderDao.incrementCouponUsedCountWithTransactionDao(
+                            connection,
+                            resolvedCouponId,
+                        );
+                        if (!incRes || incRes.affectedRows !== 1) {
+                            const couponErr = new Error("The coupon has already reached its maximum number of uses.");
+                            couponErr.code = "COUPON_INVALID";
+                            throw couponErr;
+                        }
+                    }
                 }
 
                 // ── 5a. Create order ──────────────────────────────────────────
@@ -1041,22 +1057,6 @@ exports.createOrder = asyncHandler(async (req, res) => {
                         effectiveCredit
                     );
 
-                }
-
-                // ── 5e-2. Increment coupon.usedCount by 1 only for Vouchers ───
-                if (
-                    resolvedCouponId &&
-                    String(resolvedCouponCategory || "").toLowerCase() === "vouchers"
-                ) {
-                    const incRes = await RetailOrderDao.incrementCouponUsedCountWithTransactionDao(
-                        connection,
-                        resolvedCouponId
-                    );
-                    if (!incRes || incRes.affectedRows !== 1) {
-                        const couponErr = new Error("The coupon has already reached its maximum number of uses.");
-                        couponErr.code = "COUPON_INVALID";
-                        throw couponErr;
-                    }
                 }
 
                 // ── 5f. Commit ────────────────────────────────────────────────
