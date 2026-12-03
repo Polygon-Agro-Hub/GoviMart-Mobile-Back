@@ -265,10 +265,11 @@ exports.createNotificationDao = (arg1, arg2, arg3) => {
             emitNotificationToUser(notifData.userId, notifData);
           }
 
-          // Send remote Push Notification (Expo / FCM) so user receives it when app is in background or closed
+          // Send remote Push Notification (Expo / FCM) and await completion so
+          // Vercel Serverless does not freeze before the push HTTP call finishes
           try {
             const { sendPushToUser } = require("../services/pushNotificationService");
-            sendPushToUser(notifData.userId, {
+            await sendPushToUser(notifData.userId, {
               title: notifData.title,
               body: notifData.message,
               data: {
@@ -276,11 +277,9 @@ exports.createNotificationDao = (arg1, arg2, arg3) => {
                 orderId: notifData.orderId || notifData.processOrderId,
                 invNo: notifData.invNo,
               },
-            }).catch((err) => {
-              console.warn("⚠️ [NotificationDao] Failed to send push notification:", err.message);
             });
-          } catch (e) {
-            console.warn("⚠️ [NotificationDao] Error calling sendPushToUser:", e.message);
+          } catch (err) {
+            console.warn("⚠️ [NotificationDao] Failed to send push notification:", err?.message);
           }
         }
 
