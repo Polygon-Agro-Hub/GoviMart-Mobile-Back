@@ -1809,14 +1809,8 @@ exports.cancelOrderDao = async ({ orderId, processOrderId, userId }) => {
                 typeof polygonNotificationService?.notifyPolygonOrderCancelled ===
                 "function"
             ) {
-                polygonNotificationService
-                    .notifyPolygonOrderCancelled(pOrderId, invNoDisplay, userId)
-                    .catch((err) => {
-                        console.warn(
-                            "⚠️ [CancelOrder] Polygon customer background notification error:",
-                            err?.message,
-                        );
-                    });
+                await polygonNotificationService
+                    .notifyPolygonOrderCancelled(pOrderId, invNoDisplay, userId);
             }
         } catch (polyErr) {
             console.warn(
@@ -2452,14 +2446,8 @@ exports.cancelOrderBeforeConfirmDao = async ({
                 typeof polygonNotificationService?.notifyPolygonOrderCancelled ===
                 "function"
             ) {
-                polygonNotificationService
-                    .notifyPolygonOrderCancelled(pOrderId, invNoDisplay, userId)
-                    .catch((err) => {
-                        console.warn(
-                            "⚠️ [CancelBeforeConfirm] Polygon customer background notification error:",
-                            err?.message,
-                        );
-                    });
+                await polygonNotificationService
+                    .notifyPolygonOrderCancelled(pOrderId, invNoDisplay, userId);
             }
         } catch (polyErr) {
             console.warn(

@@ -242,11 +242,13 @@ exports.triggerNotification = asyncHandler(async (req, res) => {
     emitUnreadCountToUser(targetUserId, unreadCount);
 
     const { sendPushToUser } = require("../services/pushNotificationService");
-    sendPushToUser(targetUserId, {
-      title: effectiveTitle,
-      body: effectiveBody,
-      data: payload,
-    }).catch(() => { });
+    try {
+      await sendPushToUser(targetUserId, {
+        title: effectiveTitle,
+        body: effectiveBody,
+        data: payload,
+      });
+    } catch (_) { }
 
     notifResult = payload;
   } else if (effectiveProcessOrderId) {
@@ -278,11 +280,13 @@ exports.triggerNotification = asyncHandler(async (req, res) => {
     emitUnreadCountToUser(targetUserId, newCount);
 
     const { sendPushToUser } = require("../services/pushNotificationService");
-    sendPushToUser(targetUserId, {
-      title: effectiveTitle,
-      body: effectiveBody,
-      data: payload,
-    }).catch(() => { });
+    try {
+      await sendPushToUser(targetUserId, {
+        title: effectiveTitle,
+        body: effectiveBody,
+        data: payload,
+      });
+    } catch (_) { }
 
     notifResult = payload;
   }
