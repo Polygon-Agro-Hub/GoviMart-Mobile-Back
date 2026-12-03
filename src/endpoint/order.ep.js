@@ -10,6 +10,23 @@ const {
     couponValidationSchema,
     createOrderSchema,
 } = require("../validations/order.validations");
+const dayjs = require("dayjs");
+const utc = require("dayjs/plugin/utc");
+const timezone = require("dayjs/plugin/timezone");
+
+dayjs.extend(utc);
+dayjs.extend(timezone);
+
+const TZ = "Asia/Colombo";
+
+const toColombo = (value) => {
+    if (!value) return null;
+    const d =
+        typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value.trim())
+            ? dayjs.tz(value.trim(), TZ)
+            : dayjs(value).tz(TZ);
+    return d.isValid() ? d : null;
+};
 
 // In-flight concurrency lock to prevent duplicate order creation (Risk 3.A)
 const activeOrderLocks = new Set();
@@ -130,7 +147,10 @@ const isFreeDeliveryCouponType = (type) => {
 const isPackageOnlyCoupon = (applicatedTo) =>
     String(applicatedTo || "").trim().toLowerCase() === "package only";
 
-const validateCouponEligibility = (couponData, { deliveryMethod, currentDate = new Date(), alreadyUsed = false }) => {
+const validateCouponEligibility = (
+    couponData,
+    { deliveryMethod, currentDate = new Date(), alreadyUsed = false } = {}
+) => {
     if (!couponData) {
         return { ok: false, statusCode: 404, message: "Coupon not found." };
     }
@@ -149,22 +169,26 @@ const validateCouponEligibility = (couponData, { deliveryMethod, currentDate = n
         };
     }
 
-    const startDate = couponData.startDate ? new Date(couponData.startDate) : null;
-    const endDate = couponData.endDate ? new Date(couponData.endDate) : null;
+    const now = dayjs(currentDate).tz(TZ);
 
-    if (startDate && !isNaN(startDate.getTime()) && currentDate < startDate) {
+    // Valid from 00:00:00.000 on the start date
+    const startDate = toColombo(couponData.startDate)?.startOf("day") || null;
+    // Valid until 23:59:59.999 on the end date
+    const endDate = toColombo(couponData.endDate)?.endOf("day") || null;
+
+    if (startDate && now.isBefore(startDate)) {
         return {
             ok: false,
             statusCode: 400,
-            message: `This coupon will be valid from ${startDate.toLocaleDateString()}`,
+            message: `This coupon will be valid from ${startDate.format("YYYY-MM-DD")}`,
         };
     }
 
-    if (endDate && !isNaN(endDate.getTime()) && currentDate > endDate) {
+    if (endDate && now.isAfter(endDate)) {
         return {
             ok: false,
             statusCode: 400,
-            message: `This coupon has expired on ${endDate.toLocaleDateString()}`,
+            message: `This coupon has expired on ${endDate.format("YYYY-MM-DD")} at midnight (12:00 AM).`,
         };
     }
 
@@ -260,14 +284,14 @@ exports.checkCouponAvalability = async (req, res) => {
 
         const applicableTotal = packageOnly ? packageTotal : entireOrderTotal;
 
-       const minPurchaseError = () =>
-    res.status(400).json({
-        status: false,
-        message: packageOnly
-            ? `This coupon requires a package value of at least Rs. ${formatPrice(couponData.priceLimit)}. Your package value is Rs. ${formatPrice(packageTotal)}. Add-on items are not counted.`
-            : `This coupon is valid for minimum purchase of Rs. ${formatPrice(couponData.priceLimit)}`,
-        discount: 0,
-    });
+        const minPurchaseError = () =>
+            res.status(400).json({
+                status: false,
+                message: packageOnly
+                    ? `This coupon is valid only for packages in your order. A minimum package total of Rs. ${formatPrice(couponData.priceLimit)} is required.`
+                    : `This coupon is valid for minimum purchase of Rs. ${formatPrice(couponData.priceLimit)}`,
+                discount: 0,
+            });
 
         if (couponData.type === "Percentage") {
             if (couponData.checkLimit === 1 && applicableTotal < couponData.priceLimit) {
@@ -789,20 +813,20 @@ exports.createOrder = asyncHandler(async (req, res) => {
                         : calculatedDiscountedItemsTotal;
 
                     if (
-    couponRow.checkLimit === 1 &&
-    couponRow.priceLimit != null &&
-    applicableLimitBase + 0.01 < Number(couponRow.priceLimit)
-) {
-    const fmt = (n) =>
-        Number(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    const couponErr = new Error(
-        packageOnlyCoupon
-            ? `This coupon requires a package value of at least Rs. ${fmt(couponRow.priceLimit)}. Your package value is Rs. ${fmt(calculatedPackagesTotal)}. Add-on items are not counted.`
-            : `This coupon is valid for minimum purchase of Rs. ${fmt(couponRow.priceLimit)}`,
-    );
-    couponErr.code = "COUPON_INVALID";
-    throw couponErr;
-}
+                        couponRow.checkLimit === 1 &&
+                        couponRow.priceLimit != null &&
+                        applicableLimitBase + 0.01 < Number(couponRow.priceLimit)
+                    ) {
+                        const fmt = (n) =>
+                            Number(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                        const couponErr = new Error(
+                            packageOnlyCoupon
+                                ? `This coupon is valid only for packages in your order. A minimum package total of Rs. ${formatPrice(couponData.priceLimit)} is required.`
+                                : `This coupon is valid for minimum purchase of Rs. ${fmt(couponRow.priceLimit)}`,
+                        );
+                        couponErr.code = "COUPON_INVALID";
+                        throw couponErr;
+                    }
 
                     resolvedCouponId = couponRow.id;
                     resolvedCouponType = couponRow.type || couponType || null;
