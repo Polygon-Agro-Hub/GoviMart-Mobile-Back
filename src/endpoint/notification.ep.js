@@ -6,7 +6,11 @@ const DEFAULT_LIMIT = 10;
 
 const verifyServiceToken = (req) => {
   const bearerToken = req.headers["authorization"]?.replace(/^Bearer\s+/i, "");
-  const serviceToken = req.headers["x-service-token"] || bearerToken || req.body?.serviceToken;
+  const serviceToken =
+    req.headers["x-service-token"] ||
+    bearerToken ||
+    req.body?.serviceToken ||
+    req.query?.serviceToken;
 
   const { POLYGON_TRIGGER_SECRET } = require("../constants/notification-secrets");
   if (!POLYGON_TRIGGER_SECRET || serviceToken === POLYGON_TRIGGER_SECRET) {
