@@ -44,6 +44,10 @@
     {
       "path": "/polygon/api/notification/sync-scheduled?lookbackMinutes=30&serviceToken=poly_sec_trg_89b21f92c3a504d6a7e0892",
       "schedule": "07 16 * * *"
+    },
+    {
+      "path": "/polygon/api/notification/sync-scheduled?lookbackMinutes=30&serviceToken=poly_sec_trg_89b21f92c3a504d6a7e0892",
+      "schedule": "15 8 * * *"
     }
   ]
 }
