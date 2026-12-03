@@ -210,6 +210,7 @@ exports.createNotificationDao = (arg1, arg2, arg3) => {
 
       const newId = result.insertId;
       notificationCache.markNotificationDispatched(newId);
+      exports.recordDispatchedNotificationDao(newId).catch(() => {});
 
       // Query complete notification with order details to emit via socket
       const fetchSql = `
@@ -497,13 +498,120 @@ exports.getLatestProcessOrderForUserDao = (userId) => {
   });
 };
 
+let dispatchLogReadyPromise = null;
+
+/**
+ * Ensure lightweight dispatch tracking table exists so multi-container serverless
+ * runs (e.g. Vercel) share deduplication state across +5m / +7m syncs.
+ */
+const ensureDispatchLogTable = () => {
+  if (!dispatchLogReadyPromise) {
+    const createSql = `
+      CREATE TABLE IF NOT EXISTS ordernotification_dispatch_log (
+        notificationId INT NOT NULL PRIMARY KEY,
+        dispatchedAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_dispatchedAt (dispatchedAt)
+      )
+    `;
+    dispatchLogReadyPromise = new Promise((resolve, reject) => {
+      db.collectionofficer.query(createSql, (err) => {
+        if (err) {
+          dispatchLogReadyPromise = null;
+          return reject(err);
+        }
+        resolve(true);
+      });
+    });
+  }
+  return dispatchLogReadyPromise;
+};
+
+/**
+ * Atomically claim an undispatched notification ID in DB.
+ * Returns true only if this instance inserted the claim (affectedRows === 1).
+ */
+exports.claimUndispatchedNotificationDao = async (notificationId) => {
+  const id = Number(notificationId);
+  if (!id) return false;
+
+  try {
+    await ensureDispatchLogTable();
+    return await new Promise((resolve) => {
+      db.collectionofficer.query(
+        "INSERT IGNORE INTO ordernotification_dispatch_log (notificationId) VALUES (?)",
+        [id],
+        (err, result) => {
+          if (err) {
+            console.warn("⚠️ [NotificationDao] Dispatch claim warning:", err.message);
+            return resolve(true);
+          }
+          resolve((result?.affectedRows || 0) > 0);
+        }
+      );
+    });
+  } catch (err) {
+    console.warn("⚠️ [NotificationDao] Failed ensuring dispatch log table:", err.message);
+    return true;
+  }
+};
+
+/**
+ * Best-effort DB record for notifications already dispatched immediately by API code.
+ */
+exports.recordDispatchedNotificationDao = async (notificationId) => {
+  const id = Number(notificationId);
+  if (!id) return;
+  try {
+    await ensureDispatchLogTable();
+    db.collectionofficer.query(
+      "INSERT IGNORE INTO ordernotification_dispatch_log (notificationId) VALUES (?)",
+      [id],
+      () => {}
+    );
+  } catch (_) {}
+};
+
+/**
+ * Remove dispatch log entries older than retentionDays to keep table tiny.
+ */
+exports.pruneDispatchLogDao = async (retentionDays = 7) => {
+  const days = Math.max(1, parseInt(retentionDays, 10) || 7);
+  try {
+    await ensureDispatchLogTable();
+    return await new Promise((resolve) => {
+      db.collectionofficer.query(
+        "DELETE FROM ordernotification_dispatch_log WHERE dispatchedAt < DATE_SUB(NOW(), INTERVAL ? DAY)",
+        [days],
+        (err, result) => {
+          if (err) return resolve(0);
+          resolve(result?.affectedRows || 0);
+        }
+      );
+    });
+  } catch (_) {
+    return 0;
+  }
+};
+
 /**
  * Fetch recent unread notifications created within the given lookback window (in minutes).
  * Used by the scheduled DB-event watcher to deliver notifications inserted directly by SQL events.
  */
-exports.getRecentUnreadNotificationsDao = (lookbackMinutes = 15) => {
+exports.getRecentUnreadNotificationsDao = async (lookbackMinutes = 15) => {
+  const safeMinutes = Math.max(1, parseInt(lookbackMinutes, 10) || 15);
+  let joinDispatchLog = true;
+  try {
+    await ensureDispatchLogTable();
+  } catch (err) {
+    joinDispatchLog = false;
+    console.warn("⚠️ [NotificationDao] Proceeding without dispatch log join:", err.message);
+  }
+
   return new Promise((resolve, reject) => {
-    const safeMinutes = Math.max(1, parseInt(lookbackMinutes, 10) || 15);
+    const dispatchJoin = joinDispatchLog
+      ? "LEFT JOIN ordernotification_dispatch_log dl ON dl.notificationId = n.id"
+      : "";
+    const dispatchWhere = joinDispatchLog ? "AND dl.notificationId IS NULL" : "";
 
     const sql = `
       SELECT
@@ -532,8 +640,10 @@ exports.getRecentUnreadNotificationsDao = (lookbackMinutes = 15) => {
       LEFT JOIN driverorders do_item ON do_item.orderId = po.id
       LEFT JOIN driverreturnorders dro ON dro.drvOrderId = do_item.id
       LEFT JOIN returnreason rr ON rr.id = dro.returnReasonId
+      ${dispatchJoin}
       WHERE n.isRead = 0
         AND n.createdAt >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
+        ${dispatchWhere}
         AND (
           LOWER(COALESCE(mu.buyerType, 'Retail')) != 'wholesale'
           OR (

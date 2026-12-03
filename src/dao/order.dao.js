@@ -342,6 +342,7 @@ exports.createProcessOrderWithTransactionDao = (
             sheduleDate,
             isConfirmed = 0, // <-- NEW: EPSD auto-confirm flag
             isCoupon = 0,
+            couponId = null,
             couponType = null,
             couponValue = 0.0,
             total = null,
@@ -349,6 +350,14 @@ exports.createProcessOrderWithTransactionDao = (
             discount = null,
             deliveryCharge = null,
         } = processOrderData;
+
+        const normalizeCouponType = (type) => {
+            if (!type) return null;
+            if (String(type).trim().toLowerCase() === "free delivary") {
+                return "Free Delivery";
+            }
+            return type;
+        };
 
         const formatMethod = (m) => {
             if (!m) return m;
@@ -445,14 +454,14 @@ exports.createProcessOrderWithTransactionDao = (
                                 finalMoneyPaid = 0;
                             }
 
-                            // 19 columns, invNo is @new_inv_no => 18 placeholders / 18 values
+                            // 20 columns, invNo is @new_inv_no => 19 placeholders / 19 values
                             const sql = `
                             INSERT INTO processorders (
                                 orderId, invNo, paymentMethod,
                                 isPaid, amount, creditPaid, moneyPaid, status, reportStatus, qrCode, sheduleDate,
                                 isConfirmed,
-                                isCoupon, couponType, couponValue, total, fullTotal, discount, deliveryCharge
-                            ) VALUES (?, @new_inv_no, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                isCoupon, couponId, couponType, couponValue, total, fullTotal, discount, deliveryCharge
+                            ) VALUES (?, @new_inv_no, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         `;
                             const values = [
                                 orderId,
@@ -467,7 +476,8 @@ exports.createProcessOrderWithTransactionDao = (
                                 sheduleDate ? new Date(sheduleDate) : null,
                                 Number(isConfirmed) === 1 ? 1 : 0, // <-- NEW
                                 isCoupon ? 1 : 0,
-                                isCoupon ? couponType || null : null,
+                                isCoupon && couponId ? Number(couponId) : null,
+                                isCoupon ? normalizeCouponType(couponType) : null,
                                 parseFloat(couponValue) || 0,
                                 total !== null ? parseFloat(total) : null,
                                 fullTotal !== null ? parseFloat(fullTotal) : null,
@@ -1360,7 +1370,7 @@ exports.getCouponDetailsDao = (code) => {
     return new Promise((resolve, reject) => {
         const sql = `
             SELECT 
-                id, code, type, percentage, status, checkLimit, priceLimit, fixDiscount, startDate, endDate
+                id, code, category, applicatedTo, type, percentage, status, checkLimit, priceLimit, fixDiscount, startDate, endDate, allowCount, usedCount
             FROM coupon
             WHERE code = ?
             LIMIT 1
@@ -1373,20 +1383,134 @@ exports.getCouponDetailsDao = (code) => {
 };
 
 /**
- * Fetch all available/enabled coupons from database
+ * Check whether a user has already used a specific coupon in any order
  */
-exports.getAvailableCouponsDao = () => {
+exports.hasUserUsedCouponDao = (userId, couponId) => {
+    return new Promise((resolve, reject) => {
+        if (!userId || !couponId) return resolve(false);
+        const sql = `
+            SELECT 1
+            FROM processorders po
+            INNER JOIN orders o ON po.orderId = o.id
+            WHERE o.userId = ?
+              AND po.couponId = ?
+              AND po.isCoupon = 1
+            LIMIT 1
+        `;
+        db.collectionofficer.query(sql, [userId, couponId], (err, results) => {
+            if (err) return reject(err);
+            resolve(Boolean(results && results.length > 0));
+        });
+    });
+};
+
+/**
+ * Lock and fetch a coupon row by ID or code within a transaction
+ */
+exports.getCouponForUpdateWithTransactionDao = (connection, { couponId, couponCode }) => {
+    return new Promise((resolve, reject) => {
+        let whereClause = "";
+        const params = [];
+        if (couponId) {
+            whereClause = "id = ?";
+            params.push(Number(couponId));
+        } else if (couponCode) {
+            whereClause = "code = ?";
+            params.push(String(couponCode).trim());
+        } else {
+            return resolve(null);
+        }
+
+        const sql = `
+            SELECT
+                id, code, category, applicatedTo, type, percentage, status, checkLimit, priceLimit, fixDiscount, startDate, endDate, allowCount, usedCount
+            FROM coupon
+            WHERE ${whereClause}
+            LIMIT 1
+            FOR UPDATE
+        `;
+        connection.query(sql, params, (err, results) => {
+            if (err) return reject(err);
+            resolve(results && results.length > 0 ? results[0] : null);
+        });
+    });
+};
+
+/**
+ * Check inside a transaction whether a user has already used a specific coupon
+ */
+exports.hasUserUsedCouponWithTransactionDao = (connection, userId, couponId) => {
+    return new Promise((resolve, reject) => {
+        if (!userId || !couponId) return resolve(false);
+        const sql = `
+            SELECT 1
+            FROM processorders po
+            INNER JOIN orders o ON po.orderId = o.id
+            WHERE o.userId = ?
+              AND po.couponId = ?
+              AND po.isCoupon = 1
+            LIMIT 1
+        `;
+        connection.query(sql, [userId, couponId], (err, results) => {
+            if (err) return reject(err);
+            resolve(Boolean(results && results.length > 0));
+        });
+    });
+};
+
+/**
+ * Atomically increment coupon.usedCount by 1 within a transaction
+ */
+exports.incrementCouponUsedCountWithTransactionDao = (connection, couponId) => {
     return new Promise((resolve, reject) => {
         const sql = `
-            SELECT 
-                id, code, type, percentage, status, checkLimit, priceLimit, fixDiscount, startDate, endDate, createdAt
-            FROM coupon
-            WHERE (LOWER(status) = 'enabled' OR LOWER(status) = 'active')
-              AND (startDate IS NULL OR DATE(startDate) <= CURDATE())
-              AND (endDate IS NULL OR DATE(endDate) >= CURDATE())
-            ORDER BY id DESC
+            UPDATE coupon
+            SET usedCount = COALESCE(usedCount, 0) + 1
+            WHERE id = ?
+              AND LOWER(category) = 'vouchers'
+              AND COALESCE(allowCount, 0) > 0
+              AND COALESCE(usedCount, 0) < allowCount
         `;
-        db.collectionofficer.query(sql, (err, results) => {
+        connection.query(sql, [couponId], (err, result) => {
+            if (err) return reject(err);
+            resolve({ affectedRows: result?.affectedRows || 0 });
+        });
+    });
+};
+
+/**
+ * Fetch all available/enabled coupons from database
+ */
+exports.getAvailableCouponsDao = (userId = null) => {
+    return new Promise((resolve, reject) => {
+        const params = [];
+        let userFilterClause = "";
+        if (userId) {
+            userFilterClause = `
+              AND NOT EXISTS (
+                SELECT 1
+                FROM processorders po
+                INNER JOIN orders o ON po.orderId = o.id
+                WHERE o.userId = ?
+                  AND po.couponId = coupon.id
+                  AND po.isCoupon = 1
+              )
+            `;
+            params.push(userId);
+        }
+
+        const sql = `
+    SELECT 
+        id, code, category, applicatedTo, type, percentage, status, checkLimit, priceLimit,
+        fixDiscount, startDate, endDate, allowCount, usedCount, createdAt
+    FROM coupon
+    WHERE (LOWER(status) = 'enabled' OR LOWER(status) = 'active')
+      AND (startDate IS NULL OR DATE(startDate) <= CURDATE())
+      AND (endDate IS NULL OR DATE(endDate) >= CURDATE())
+      ${userFilterClause}
+    ORDER BY id DESC
+`;
+        db.collectionofficer.query(sql, params, (err, results) => {
             if (err) return reject(err);
             resolve(results || []);
         });
@@ -1400,6 +1524,13 @@ exports.getUserCartTotalDao = (userId, cartId) => {
     return new Promise((resolve) => {
         const sql = `
             SELECT 
+                (
+                    SELECT COUNT(*)
+                    FROM cartpackage cp
+                    JOIN cart c ON cp.cartId = c.id
+                    WHERE ${cartId ? "c.id = ?" : "c.userId = ?"}
+                      AND cp.qty > 0
+                ) AS packageCount,
                 (
                     SELECT COALESCE(SUM((mp.productPrice + mp.packingFee + mp.serviceFee) * cp.qty), 0)
                     FROM cartpackage cp
@@ -1423,16 +1554,18 @@ exports.getUserCartTotalDao = (userId, cartId) => {
                 ) AS itemTotal
         `;
         const param = cartId || userId;
-        db.collectionofficer.query(sql, [param, param], (err, rows) => {
+        db.collectionofficer.query(sql, [param, param, param], (err, rows) => {
             if (err || !rows || rows.length === 0) {
-                return resolve({ price: 0, count: 0 });
+                return resolve({ price: 0, packageTotal: 0, itemTotal: 0, packageCount: 0 });
             }
+            const packageCount = parseInt(rows[0].packageCount, 10) || 0;
             const packageTotal = parseFloat(rows[0].packageTotal) || 0;
             const itemTotal = parseFloat(rows[0].itemTotal) || 0;
             resolve({
                 price: packageTotal + itemTotal,
                 packageTotal,
                 itemTotal,
+                packageCount,
             });
         });
     });
@@ -2073,8 +2206,8 @@ async function getOrdersForSheduleDate(
         rows.length > 0 && rows[0].createdAt
             ? new Date(rows[0].createdAt).toISOString().slice(0, 10)
             : new Date(new Date(alaCarteDate).getTime() - 2 * 86400000)
-                  .toISOString()
-                  .slice(0, 10);
+                .toISOString()
+                .slice(0, 10);
 
     return {
         sheduleDate: alaCarteDate,
