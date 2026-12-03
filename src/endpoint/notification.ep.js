@@ -6,7 +6,11 @@ const DEFAULT_LIMIT = 10;
 
 const verifyServiceToken = (req) => {
   const bearerToken = req.headers["authorization"]?.replace(/^Bearer\s+/i, "");
-  const serviceToken = req.headers["x-service-token"] || bearerToken || req.body?.serviceToken;
+  const serviceToken =
+    req.headers["x-service-token"] ||
+    bearerToken ||
+    req.body?.serviceToken ||
+    req.query?.serviceToken;
 
   const { POLYGON_TRIGGER_SECRET } = require("../constants/notification-secrets");
   if (!POLYGON_TRIGGER_SECRET || serviceToken === POLYGON_TRIGGER_SECRET) {
@@ -238,11 +242,13 @@ exports.triggerNotification = asyncHandler(async (req, res) => {
     emitUnreadCountToUser(targetUserId, unreadCount);
 
     const { sendPushToUser } = require("../services/pushNotificationService");
-    sendPushToUser(targetUserId, {
-      title: effectiveTitle,
-      body: effectiveBody,
-      data: payload,
-    }).catch(() => { });
+    try {
+      await sendPushToUser(targetUserId, {
+        title: effectiveTitle,
+        body: effectiveBody,
+        data: payload,
+      });
+    } catch (_) { }
 
     notifResult = payload;
   } else if (effectiveProcessOrderId) {
@@ -274,11 +280,13 @@ exports.triggerNotification = asyncHandler(async (req, res) => {
     emitUnreadCountToUser(targetUserId, newCount);
 
     const { sendPushToUser } = require("../services/pushNotificationService");
-    sendPushToUser(targetUserId, {
-      title: effectiveTitle,
-      body: effectiveBody,
-      data: payload,
-    }).catch(() => { });
+    try {
+      await sendPushToUser(targetUserId, {
+        title: effectiveTitle,
+        body: effectiveBody,
+        data: payload,
+      });
+    } catch (_) { }
 
     notifResult = payload;
   }
