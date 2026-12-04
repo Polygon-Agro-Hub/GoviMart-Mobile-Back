@@ -188,7 +188,7 @@ const validateCouponEligibility = (
         return {
             ok: false,
             statusCode: 400,
-            message: `This coupon has expired on ${endDate.format("YYYY-MM-DD")} at midnight (12:00 AM).`,
+            message: `This coupon has expired on ${endDate.format("YYYY-MM-DD")} at midnight (11:59 PM).`,
         };
     }
 
