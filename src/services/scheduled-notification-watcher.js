@@ -21,8 +21,6 @@ const SCHEDULED_CHECK_SLOTS = [
   { time: "19:07", eventTime: "19:00", kind: "retry" },
   { time: "21:35", eventTime: "21:30", kind: "primary" },
   { time: "21:37", eventTime: "21:30", kind: "retry" },
-  // TEMP TEST: 03:30 PM IST
-  { time: "15:30", eventTime: "15:25", kind: "test" },
 ];
 
 const slotLookup = new Map(SCHEDULED_CHECK_SLOTS.map((slot) => [slot.time, slot]));
