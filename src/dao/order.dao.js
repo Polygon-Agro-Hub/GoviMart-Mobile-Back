@@ -386,22 +386,33 @@ exports.createProcessOrderWithTransactionDao = (
             }
         };
 
-        // Call stored procedure to generate invoice number
-        connection.query(
-            "CALL `generate_invoice_number`(@new_inv_no)",
-            [],
-            (err) => {
-                if (err) return reject(err);
+        const generateInvoiceNumberOnPool = () =>
+            new Promise((resInv, rejInv) => {
+                db.collectionofficer.getConnection((poolErr, invConn) => {
+                    if (poolErr) return rejInv(poolErr);
+                    // Run stored procedure on its own pool connection because
+                    // generate_invoice_number executes START TRANSACTION / COMMIT,
+                    // which would otherwise implicitly commit the caller's outer tx.
+                    invConn.query("CALL `generate_invoice_number`(@new_inv_no)", [], (err) => {
+                        if (err) {
+                            invConn.release();
+                            return rejInv(err);
+                        }
+                        invConn.query("SELECT @new_inv_no AS inv_no", [], (err2, rows) => {
+                            invConn.release();
+                            if (err2) return rejInv(err2);
+                            const invNo = rows?.[0]?.inv_no;
+                            if (!invNo) return rejInv(new Error("Failed to generate invoice number"));
+                            resInv(invNo);
+                        });
+                    });
+                });
+            });
 
-                connection.query("SELECT @new_inv_no AS inv_no", [], (err2, rows) => {
-                    if (err2) return reject(err2);
-
-                    const invNo = rows?.[0]?.inv_no;
-                    if (!invNo)
-                        return reject(new Error("Failed to generate invoice number"));
-
-                    generateAndUploadQRCode(invNo)
-                        .then((qrCodeUrl) => {
+        // Generate invoice number on a separate connection to preserve outer tx atomicity
+        generateInvoiceNumberOnPool()
+            .then((invNo) => {
+                return generateAndUploadQRCode(invNo).then((qrCodeUrl) => {
                             const formattedMethod = formatMethod(paymentMethod);
                             const normalized = formattedMethod
                                 ? formattedMethod.toLowerCase()
@@ -454,17 +465,18 @@ exports.createProcessOrderWithTransactionDao = (
                                 finalMoneyPaid = 0;
                             }
 
-                            // 20 columns, invNo is @new_inv_no => 19 placeholders / 19 values
+                            // 20 columns => 20 placeholders / 20 values
                             const sql = `
                             INSERT INTO processorders (
                                 orderId, invNo, paymentMethod,
                                 isPaid, amount, creditPaid, moneyPaid, status, reportStatus, qrCode, sheduleDate,
                                 isConfirmed,
                                 isCoupon, couponId, couponType, couponValue, total, fullTotal, discount, deliveryCharge
-                            ) VALUES (?, @new_inv_no, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         `;
                             const values = [
                                 orderId,
+                                invNo,
                                 finalMethod,
                                 finalIsPaid,
                                 finalAmount,
@@ -504,11 +516,9 @@ exports.createProcessOrderWithTransactionDao = (
                                 }
                                 resolve({ insertId: insertResult.insertId, invNo, qrCodeUrl });
                             });
-                        })
-                        .catch(reject);
                 });
-            },
-        );
+            })
+            .catch(reject);
     });
 };
 
