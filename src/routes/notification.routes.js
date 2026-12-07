@@ -9,5 +9,9 @@ router.put("/read-all", authMiddleware, notificationEp.markAllAsRead);
 router.post("/seed-dummy", authMiddleware, notificationEp.seedDummyNotifications);
 router.post("/save-push-token", authMiddleware, notificationEp.savePushToken);
 router.post("/trigger", notificationEp.triggerNotification);
+router
+  .route("/sync-scheduled")
+  .get(notificationEp.syncScheduledNotifications)
+  .post(notificationEp.syncScheduledNotifications);
 
 module.exports = router;

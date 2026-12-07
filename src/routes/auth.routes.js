@@ -325,6 +325,8 @@ router.post('/logout', userAuthEp.logout);
  *       401:
  *         description: Invalid or expired refresh token.
  */
+router.post('/refresh-token', userAuthEp.refreshToken);
+
 // Forgot Password Routes
 router.post('/forgot-password/request-otp', userAuthEp.forgotPasswordRequestOtp);
 router.post('/forgot-password/resend-otp', userAuthEp.forgotPasswordResendOtp);

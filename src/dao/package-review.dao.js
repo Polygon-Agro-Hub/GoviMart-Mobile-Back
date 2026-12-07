@@ -1,5 +1,7 @@
 const db = require("../startup/database");
 const { getRemainingPackingTarget } = require("./packing-target.dao");
+const { markNotificationDispatched } = require("../services/notification-cache");
+const { recordDispatchedNotificationDao } = require("./notification.dao");
 
 // ============================================================================
 // NOTES
@@ -1740,12 +1742,16 @@ exports.cancelOrderDao = async ({ orderId, processOrderId, userId }) => {
         const notifMsg = `Your order #${invNoDisplay} has been cancelled successfully.`;
 
         try {
-            await run(
+            const notifInsertRes = await run(
                 connection,
                 `INSERT INTO ordernotfication (orderId, Title, message, isRead, createdAt)
                  VALUES (?, 'Order Cancelled', ?, 0, NOW())`,
                 [pOrderId, notifMsg],
             );
+            if (notifInsertRes?.insertId) {
+                markNotificationDispatched(notifInsertRes.insertId);
+                recordDispatchedNotificationDao(notifInsertRes.insertId).catch(() => {});
+            }
         } catch (notifErr) {
             console.error("❌ Error inserting ordernotfication on cancel:", notifErr);
         }
@@ -1803,14 +1809,8 @@ exports.cancelOrderDao = async ({ orderId, processOrderId, userId }) => {
                 typeof polygonNotificationService?.notifyPolygonOrderCancelled ===
                 "function"
             ) {
-                polygonNotificationService
-                    .notifyPolygonOrderCancelled(pOrderId, invNoDisplay, userId)
-                    .catch((err) => {
-                        console.warn(
-                            "⚠️ [CancelOrder] Polygon customer background notification error:",
-                            err?.message,
-                        );
-                    });
+                await polygonNotificationService
+                    .notifyPolygonOrderCancelled(pOrderId, invNoDisplay, userId);
             }
         } catch (polyErr) {
             console.warn(
@@ -2379,12 +2379,16 @@ exports.cancelOrderBeforeConfirmDao = async ({
         const notifMsg = `Your order #${invNoDisplay} has been cancelled successfully.`;
 
         try {
-            await run(
+            const notifInsertRes = await run(
                 connection,
                 `INSERT INTO ordernotfication (orderId, Title, message, isRead, createdAt)
                  VALUES (?, 'Order Cancelled', ?, 0, NOW())`,
                 [pOrderId, notifMsg],
             );
+            if (notifInsertRes?.insertId) {
+                markNotificationDispatched(notifInsertRes.insertId);
+                recordDispatchedNotificationDao(notifInsertRes.insertId).catch(() => {});
+            }
         } catch (notifErr) {
             console.error("❌ Error inserting ordernotfication on cancel:", notifErr);
         }
@@ -2442,14 +2446,8 @@ exports.cancelOrderBeforeConfirmDao = async ({
                 typeof polygonNotificationService?.notifyPolygonOrderCancelled ===
                 "function"
             ) {
-                polygonNotificationService
-                    .notifyPolygonOrderCancelled(pOrderId, invNoDisplay, userId)
-                    .catch((err) => {
-                        console.warn(
-                            "⚠️ [CancelBeforeConfirm] Polygon customer background notification error:",
-                            err?.message,
-                        );
-                    });
+                await polygonNotificationService
+                    .notifyPolygonOrderCancelled(pOrderId, invNoDisplay, userId);
             }
         } catch (polyErr) {
             console.warn(
