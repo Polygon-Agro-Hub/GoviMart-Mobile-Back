@@ -134,7 +134,7 @@ exports.getProductsByCategoryDaoWholesale = (category, search) => {
 exports.getAllProductDao = (search) => {
   return new Promise((resolve, reject) => {
     let sql = `
-        SELECT mp.id, mp.displayName, mp.image, (mp.productPrice + mp.packingFee + mp.serviceFee) AS subTotal,
+        SELECT mp.id, mp.displayName, mp.image, mp.packageFee AS subTotal,
                mp.packageType, DATE_FORMAT(mp.endDate, '%Y-%m-%d') AS endDate
         FROM marketplacepackages mp
         LEFT JOIN definepackage dp ON mp.id = dp.packageId
