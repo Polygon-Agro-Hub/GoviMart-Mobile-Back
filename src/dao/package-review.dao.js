@@ -206,7 +206,8 @@ exports.getOrderPackageReviewDao = (orderIdOrProcessOrderId, userId) => {
                             mp.productPrice AS unitPrice,
                             mp.packingFee,
                             mp.serviceFee,
-                            (mp.productPrice + mp.packingFee + mp.serviceFee) AS packageTotalUnit,
+                            mp.packageFee AS packageTotalUnit ,
+                            (mp.productPrice + mp.packingFee + mp.serviceFee) AS packagenoramlUnit,
                             dfp.price AS definePackagePrice,
                             GREATEST(COALESCE(dfp.price, mp.productPrice) - mp.productPrice, 0) AS discountPerUnit
                         FROM orderpackage op
@@ -2038,7 +2039,7 @@ exports.confirmOrderWithLivePricesDao = ({
                     // 4. Packages: payable total + package discount (current prices)
                     const pkgRows = await q(
                         `SELECT
-                            COALESCE(SUM((mp.productPrice + mp.packingFee + mp.serviceFee) * op.qty), 0) AS packageTotal,
+                            COALESCE(SUM(COALESCE(mp.packageFee, 0) * op.qty), 0) AS packageTotal,
                             COALESCE(SUM(GREATEST(COALESCE(dfp.price, mp.productPrice) - mp.productPrice, 0) * op.qty), 0) AS packageDiscount
                          FROM orderpackage op
                          JOIN marketplacepackages mp ON op.packageId = mp.id

@@ -1036,10 +1036,11 @@ exports.getOrderPackageDetailsDao = async (orderId) => {
                 op.packingStatus,
                 mp.displayName,
                 mp.image AS packageImage,
+                mp.packageFee AS productPrice,
                 mp.productPrice AS rawProductPrice,
                 mp.packingFee AS rawPackingFee,
                 mp.serviceFee AS rawServiceFee,
-                (mp.productPrice + mp.packingFee + mp.serviceFee) AS productPrice
+                (mp.productPrice + mp.packingFee + mp.serviceFee) AS price
               FROM orderpackage op
               JOIN marketplacepackages mp ON op.packageId = mp.id
               WHERE op.orderId = ?
@@ -1201,6 +1202,7 @@ function buildPackageList(packRows, itemsByPackId) {
                 packageImage: pack.packageImage,
                 productPrice: `Rs. ${priceVal.toFixed(2)}`,
                 priceNum: priceVal,
+                packingStatus: pack.packingStatus,
                 products: itemsByPackId[pack.orderPackageId] || [],
             });
         }
@@ -1542,7 +1544,7 @@ exports.getUserCartTotalDao = (userId, cartId) => {
                       AND cp.qty > 0
                 ) AS packageCount,
                 (
-                    SELECT COALESCE(SUM((mp.productPrice + mp.packingFee + mp.serviceFee) * cp.qty), 0)
+                    SELECT COALESCE(SUM(COALESCE(mp.packageFee, 0) * cp.qty), 0)
                     FROM cartpackage cp
                     JOIN marketplacepackages mp ON cp.packageId = mp.id
                     JOIN cart c ON cp.cartId = c.id
@@ -1816,7 +1818,8 @@ exports.getInvoiceByOrderIdDao = (
                     mp.productPrice,
                     mp.packingFee,
                     mp.serviceFee,
-                    (mp.productPrice + mp.packingFee + mp.serviceFee) AS unitPrice,
+                    mp.packageFee AS unitPrice ,
+                    (mp.productPrice + mp.packingFee + mp.serviceFee) AS Price,
                     op.qty AS quantity,
                     ((mp.productPrice + mp.packingFee + mp.serviceFee) * op.qty) AS amount
                 FROM orderpackage op
