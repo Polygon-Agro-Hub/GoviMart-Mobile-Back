@@ -338,7 +338,6 @@ exports.getEnabledItemsByProductTypeDao = (productTypeId, buyerType = "Retail") 
         m.displayName
       FROM marketplaceitems m
       WHERE m.productTypeId = ?
-        AND m.isEnable = 1
         AND LOWER(m.category) = LOWER(?)
       ORDER BY m.displayName ASC
     `;

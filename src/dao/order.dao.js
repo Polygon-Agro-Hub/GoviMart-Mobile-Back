@@ -1202,6 +1202,7 @@ function buildPackageList(packRows, itemsByPackId) {
                 packageImage: pack.packageImage,
                 productPrice: `Rs. ${priceVal.toFixed(2)}`,
                 priceNum: priceVal,
+                packingStatus: pack.packingStatus,
                 products: itemsByPackId[pack.orderPackageId] || [],
             });
         }
