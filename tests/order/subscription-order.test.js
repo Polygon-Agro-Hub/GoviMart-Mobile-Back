@@ -148,6 +148,7 @@ describe("Direct Subscription Order Isolation & ordersubcriptions Persistence", 
       fakeConnection,
       expect.objectContaining({
         orderId: 999,
+        isConfirmed: 0,
         skipQrCode: true,
         deliveryCharge: 0,
         total: 1190,
@@ -232,6 +233,7 @@ describe("Direct Subscription Order Isolation & ordersubcriptions Persistence", 
     expect(RetailOrderDao.createProcessOrderWithTransactionDao).toHaveBeenCalledWith(
       fakeConnection,
       expect.objectContaining({
+        isConfirmed: 1,
         skipQrCode: false,
       }),
     );
@@ -240,7 +242,7 @@ describe("Direct Subscription Order Isolation & ordersubcriptions Persistence", 
       expect.objectContaining({
         orderId: 999,
         allocatedAmount: 19080,
-        usedallocated: 19080,
+        usedallocated: 17490,
         packPrice: 1590,
         ordCount: 12,
         remainOrdCount: 11,

@@ -826,8 +826,8 @@ exports.createOrder = asyncHandler(async (req, res) => {
     }
     const earliestDateStr = toDateStr(earliestDateObj);
 
-    // ala carte only OR package + isFinalizeImdt = 1
-    const isAutoConfirmType = !hasPackages || Number(isFinalizeImdt) === 1;
+    // ala carte only OR package + isFinalizeImdt = 1 OR subscription order (on EPSD)
+    const isAutoConfirmType = !hasPackages || Number(isFinalizeImdt) === 1 || isSubscriptionOrder;
 
     // Mirrors client: no EPSD available / package unavailable on EPSD
     const isEarliestBlocked =
@@ -1101,6 +1101,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
                         : 0;
                     const rowAmount = clientIsPaid === 1 ? processOrderBaseTotal : 0;
 
+                    const firstIsConfirmed = shouldAutoConfirm(firstScheduleDate);
                     const proc = await RetailOrderDao.createProcessOrderWithTransactionDao(connection, {
                         orderId,
                         paymentMethod: paymentMethod || "Card",
@@ -1110,7 +1111,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
                         moneyPaid: rowMoneyPaid,
                         status: "Ordered",
                         sheduleDate: firstScheduleDate,
-                        isConfirmed: shouldAutoConfirm(firstScheduleDate),
+                        isConfirmed: firstIsConfirmed,
                         skipQrCode: !isDateOnEpsd(firstScheduleDate),
                         ...firstOrderFinancials,
                     });
@@ -1126,12 +1127,18 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     );
 
                     // ── 5d-2. Insert 1 row into ordersubcriptions ─────────────
+                    const subUsedAllocated = isSubscriptionOrder
+                        ? (firstIsConfirmed === 1 && subscriptionSinglePackagePrice !== null
+                            ? Math.max(0, parseFloat((calculatedGrandTotal - subscriptionSinglePackagePrice).toFixed(2)))
+                            : calculatedGrandTotal)
+                        : null;
+
                     await RetailOrderDao.createOrderSubscriptionWithTransactionDao(connection, {
                         orderId,
                         lastSheduleDate: lastScheduleDate,
                         allSheduleDates: allScheduleDateStrings,
                         allocatedAmount: isSubscriptionOrder ? calculatedGrandTotal : null,
-                        usedallocated: isSubscriptionOrder ? calculatedGrandTotal : null,
+                        usedallocated: subUsedAllocated,
                         packPrice:
                             isSubscriptionOrder && subscriptionSinglePackagePrice !== null
                                 ? subscriptionSinglePackagePrice
