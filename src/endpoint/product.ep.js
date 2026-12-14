@@ -110,6 +110,10 @@ exports.getPackageDetails = async (req, res) => {
       packageInfo: packageInfo || null,
       packageType: packageInfo?.packageType || null,
       endDate: packageInfo?.endDate || null,
+      packageFee: Number(packageInfo?.packageFee) || 0,
+      quarterlyPrice: Number(packageInfo?.quarterlyPrice) || 0,
+      halfYearPrice: Number(packageInfo?.halfYearPrice) || 0,
+      annualPrice: Number(packageInfo?.annualPrice) || 0,
     });
   } catch (err) {
     console.error("❌ Error during get product:", err);
