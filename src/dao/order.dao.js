@@ -537,26 +537,41 @@ exports.createOrderSubscriptionWithTransactionDao = (
         const {
             orderId,
             lastSheduleDate,
+            allSheduleDates = null,
             allocatedAmount = null,
             usedallocated = null,
+            packPrice = null,
+            ordCount = 0,
             remainOrdCount = 0,
             grpStatus = "Active",
         } = subscriptionData;
 
+        const serializedScheduleDates =
+            allSheduleDates == null
+                ? null
+                : typeof allSheduleDates === "string"
+                  ? allSheduleDates
+                  : JSON.stringify(allSheduleDates);
+
         const sql = `
             INSERT INTO ordersubcriptions (
-                orderId, lastSheduleDate, allocatedAmount, usedallocated, remainOrdCount, grpStatus
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                orderId, lastSheduleDate, allSheduleDates, allocatedAmount, usedallocated, packPrice, ordCount, remainOrdCount, grpStatus
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         `;
         const values = [
             orderId,
             lastSheduleDate ? new Date(lastSheduleDate) : null,
+            serializedScheduleDates,
             allocatedAmount !== null && allocatedAmount !== undefined
                 ? parseFloat(allocatedAmount)
                 : null,
             usedallocated !== null && usedallocated !== undefined
                 ? parseFloat(usedallocated)
                 : null,
+            packPrice !== null && packPrice !== undefined
+                ? parseFloat(packPrice)
+                : null,
+            Math.max(0, parseInt(ordCount, 10) || 0),
             Math.max(0, parseInt(remainOrdCount, 10) || 0),
             grpStatus || "Active",
         ];
