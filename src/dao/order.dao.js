@@ -248,10 +248,14 @@ exports.createOrderWithTransactionDao = (connection, orderData) => {
             companycenterId,
             deliveryCharge,
             isFinalizeImdt,
-            ordType = "Reguler",
+            ordType = "Regular",
         } = orderData;
 
-        const normalizedOrdType = ordType === "Subcription" ? "Subcription" : "Reguler";
+        const normalizedOrdType = ["subscription", "subcription"].includes(
+            String(ordType || "").trim().toLowerCase(),
+        )
+            ? "Subscription"
+            : "Regular";
 
         // ── orders.total = fullTotal + discount ───────────────────────────────
         const parsedFullTotal = parseFloat(fullTotal) || 0;
@@ -968,7 +972,7 @@ exports.getRetailOrderHistoryDao = async (userId) => {
                         orderId: String(order.orderId ?? order.parentOrderId),
                         // orders.id
                         parentOrderId: String(order.parentOrderId),
-                        ordType: order.ordType || "Reguler",
+                        ordType: order.ordType || "Regular",
                         invoiceNo: order.invoiceNo ? String(order.invoiceNo) : "N/A",
                         scheduleDate: order.scheduleDate || "N/A",
                         scheduleTime: order.scheduleTime || "N/A",
@@ -2743,7 +2747,7 @@ exports.getRecurringOrderDetailsDao = async (parentOrderId, userId) => {
 
     return {
         parentOrderId: String(head.parentOrderId),
-        ordType: head.ordType || "Reguler",
+        ordType: head.ordType || "Regular",
         scheduleType: head.scheduleType || null,
         subscriptionType, // "Recurring" | "Package"
         groupStatus: head.grpStatus || "Active",
