@@ -489,6 +489,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
     let calculatedDiscountedItemsTotal = 0;
     let calculatedPackagesTotal = 0;
     let subscriptionWeeks = null;
+    let subscriptionSinglePackagePrice = null;
 
     if (isSubscriptionOrder) {
         // Direct subscription checkout: ignore any separate items in user's cart
@@ -525,6 +526,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
             weeks = 12;
         }
         subscriptionWeeks = weeks;
+        subscriptionSinglePackagePrice = Math.round(weeklyPrice * 100) / 100;
 
         cartItems = [{ packageId: subPackageId, qty: 1, itemType: "package" }];
         hasPackages = true;
@@ -992,14 +994,21 @@ exports.createOrder = asyncHandler(async (req, res) => {
                 let primaryScheduledDate = null;
                 const createdProcessOrders = [];
 
-                // Financial fields for 1st processorder (coupon applied if any)
+                // Financial fields for 1st processorder (subscriptions store only the selected single package price)
+                const processOrderBaseTotal =
+                    isSubscriptionOrder && subscriptionSinglePackagePrice !== null
+                        ? subscriptionSinglePackagePrice
+                        : calculatedGrandTotal;
                 const firstOrderFinancials = {
                     isCoupon: isCoupon ? 1 : 0,
                     couponId: isCoupon ? resolvedCouponId : null,
                     couponType: isCoupon ? resolvedCouponType || null : null,
                     couponValue: finalCouponValue,
-                    total: parseFloat((calculatedGrandTotal + effectiveProductDiscount).toFixed(2)),
-                    fullTotal: calculatedGrandTotal,
+                    total:
+                        isSubscriptionOrder && subscriptionSinglePackagePrice !== null
+                            ? subscriptionSinglePackagePrice
+                            : parseFloat((calculatedGrandTotal + effectiveProductDiscount).toFixed(2)),
+                    fullTotal: processOrderBaseTotal,
                     discount: effectiveProductDiscount,
                     deliveryCharge: finalDeliveryCharge,
                 };
@@ -1015,59 +1024,82 @@ exports.createOrder = asyncHandler(async (req, res) => {
                 const isRecurring = normScheduleType === "Once a Week" || normScheduleType === "Twice a Week";
 
                 if (isRecurring) {
-                    // Resolve all recurring order dates from calculatedOrders or by generating them
-                    const targetDates = [];
-                    if (Array.isArray(calculatedOrders) && calculatedOrders.length > 0) {
-                        for (const orderItem of calculatedOrders) {
-                            const d = parseScheduleDate(orderItem.date || orderItem.dateStr);
-                            if (d) targetDates.push(d);
+                    // Generate all recurring/subscription schedule dates authoritatively on the backend
+                    // (strictly numWeeks occurrences per selected weekday so e.g. 12 weeks = 12 orders, never 13)
+                    const DAY_MAP = { Mo: 1, Tu: 2, We: 3, Th: 4, Fr: 5, Sa: 6, Su: 0 };
+
+                    let baseMinDate = null;
+                    if (checkoutDetails?.earliestDeliveryDate) {
+                        baseMinDate = parseScheduleDate(checkoutDetails.earliestDeliveryDate);
+                    }
+                    if (!baseMinDate) {
+                        const nowColombo = dayjs().tz(TZ);
+                        const isWholesaleBuyer = String(buyerType || "").toLowerCase().includes("wholesale");
+                        const isAfterCutoff = nowColombo.hour() >= 18;
+                        const baseGapDays = isWholesaleBuyer || !hasPackages ? 2 : 3;
+                        const extraGapDays = isAfterCutoff ? baseGapDays + 1 : baseGapDays;
+                        baseMinDate = new Date(
+                            nowColombo.year(),
+                            nowColombo.month(),
+                            nowColombo.date() + extraGapDays,
+                        );
+                    }
+                    baseMinDate.setHours(0, 0, 0, 0);
+
+                    let parsedDays = effRecurringDays;
+                    if (typeof parsedDays === "string") {
+                        try {
+                            parsedDays = JSON.parse(parsedDays);
+                        } catch {
+                            parsedDays = parsedDays.split(",").map((s) => s.trim()).filter(Boolean);
                         }
                     }
 
-                    if (targetDates.length === 0) {
-                        const DAY_MAP = { Mo: 1, Tu: 2, We: 3, Th: 4, Fr: 5, Sa: 6, Su: 0 };
-                        const minDate = new Date();
-                        minDate.setDate(minDate.getDate() + 3);
-                        minDate.setHours(0, 0, 0, 0);
+                    const fallbackDays = normScheduleType === "Twice a Week" ? ["Tu", "Sa"] : ["Tu"];
+                    const rawDaysList = Array.isArray(parsedDays) && parsedDays.length > 0
+                        ? parsedDays
+                        : fallbackDays;
+                    const maxDaysPerWeek = normScheduleType === "Twice a Week" ? 2 : 1;
+                    const uniqueDays = [...new Set(rawDaysList)].slice(0, maxDaysPerWeek);
 
-                        const daysArr = Array.isArray(effRecurringDays) && effRecurringDays.length > 0
-                            ? effRecurringDays
-                            : normScheduleType === "Twice a Week" ? ["Tu", "Sa"] : ["Tu"];
+                    const numWeeks = Math.max(
+                        1,
+                        isSubscriptionOrder
+                            ? (parseInt(subscriptionWeeks, 10) || 12)
+                            : (parseInt(effValidityPeriod, 10) || 4),
+                    );
 
-                        const numWeeks = isSubscriptionOrder
-                            ? subscriptionWeeks
-                            : (parseInt(effValidityPeriod, 10) || 4);
-                        const allComputed = [];
-
-                        daysArr.forEach((d) => {
-                            const targetDay = DAY_MAP[d] !== undefined ? DAY_MAP[d] : 2;
-                            const firstDate = new Date(minDate);
-                            while (firstDate.getDay() !== targetDay) {
-                                firstDate.setDate(firstDate.getDate() + 1);
-                            }
-                            for (let w = 0; w < numWeeks; w++) {
-                                const nextDate = new Date(firstDate);
-                                nextDate.setDate(firstDate.getDate() + w * 7);
-                                allComputed.push(nextDate);
-                            }
-                        });
-
-                        allComputed.sort((a, b) => a.getTime() - b.getTime());
-                        targetDates.push(...allComputed);
-                    }
+                    const targetDates = [];
+                    uniqueDays.forEach((dayCode) => {
+                        const targetDay = DAY_MAP[dayCode] !== undefined ? DAY_MAP[dayCode] : 2;
+                        const firstDate = new Date(baseMinDate);
+                        while (firstDate.getDay() !== targetDay) {
+                            firstDate.setDate(firstDate.getDate() + 1);
+                        }
+                        for (let w = 0; w < numWeeks; w++) {
+                            const nextDate = new Date(firstDate);
+                            nextDate.setDate(firstDate.getDate() + w * 7);
+                            targetDates.push(nextDate);
+                        }
+                    });
 
                     // Create ONLY the first order's processorders record; skip QR code if 1st schedule date != EPSD
                     targetDates.sort((a, b) => a.getTime() - b.getTime());
+                    const allScheduleDateStrings = targetDates.map((d) => toDateStr(d));
+                    const totalOrderCount = targetDates.length;
                     const firstScheduleDate = targetDates[0];
                     const lastScheduleDate = targetDates[targetDates.length - 1];
-                    const remainingOrderCount = Math.max(0, targetDates.length - 1);
+                    const remainingOrderCount = Math.max(0, totalOrderCount - 1);
 
                     const clientIsPaid = serverVerifiedIsPaid;
-                    const rowCreditPaid = effectiveCredit;
+                    const rowCreditPaid =
+                        isSubscriptionOrder && subscriptionSinglePackagePrice !== null
+                            ? parseFloat(Math.min(effectiveCredit, processOrderBaseTotal).toFixed(2))
+                            : effectiveCredit;
                     const rowMoneyPaid = clientIsPaid === 1
-                        ? Math.max(0, calculatedGrandTotal - effectiveCredit)
+                        ? Math.max(0, parseFloat((processOrderBaseTotal - rowCreditPaid).toFixed(2)))
                         : 0;
-                    const rowAmount = clientIsPaid === 1 ? calculatedGrandTotal : 0;
+                    const rowAmount = clientIsPaid === 1 ? processOrderBaseTotal : 0;
 
                     const proc = await RetailOrderDao.createProcessOrderWithTransactionDao(connection, {
                         orderId,
@@ -1097,8 +1129,14 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     await RetailOrderDao.createOrderSubscriptionWithTransactionDao(connection, {
                         orderId,
                         lastSheduleDate: lastScheduleDate,
+                        allSheduleDates: allScheduleDateStrings,
                         allocatedAmount: isSubscriptionOrder ? calculatedGrandTotal : null,
                         usedallocated: isSubscriptionOrder ? calculatedGrandTotal : null,
+                        packPrice:
+                            isSubscriptionOrder && subscriptionSinglePackagePrice !== null
+                                ? subscriptionSinglePackagePrice
+                                : (hasPackages ? calculatedPackagesTotal : null),
+                        ordCount: totalOrderCount,
                         remainOrdCount: remainingOrderCount,
                         grpStatus: "Active",
                     });

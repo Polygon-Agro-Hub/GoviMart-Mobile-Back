@@ -17,12 +17,16 @@ jest.mock("../../src/services/sms/order-sms.service", () => ({
   sendOrderPlacedAfterEpsdCreditSms: jest.fn().mockResolvedValue(true),
   sendOrderPlacedAfterEpsdSms: jest.fn().mockResolvedValue(true),
 }));
+jest.mock("../../src/services/payment/payment.factory", () => ({
+  getGateway: jest.fn(),
+}));
 
 const db = require("../../src/startup/database");
 const RetailOrderDao = require("../../src/dao/order.dao");
 const cartDao = require("../../src/dao/cart.dao");
 const customerDao = require("../../src/dao/customer.dao");
 const ProductDao = require("../../src/dao/product.dao");
+const paymentGatewayFactory = require("../../src/services/payment/payment.factory");
 const orderEp = require("../../src/endpoint/order.ep");
 
 describe("Direct Subscription Order Isolation & ordersubcriptions Persistence", () => {
@@ -138,7 +142,7 @@ describe("Direct Subscription Order Isolation & ordersubcriptions Persistence", 
       }),
     );
 
-    // Only 1st processorder is created, and skipQrCode=true because 2026-12-23 !== EPSD 2026-12-17
+    // Only 1st processorder is created with selected single package price (1190), skipping QR because 2026-12-23 !== EPSD 2026-12-17
     expect(RetailOrderDao.createProcessOrderWithTransactionDao).toHaveBeenCalledTimes(1);
     expect(RetailOrderDao.createProcessOrderWithTransactionDao).toHaveBeenCalledWith(
       fakeConnection,
@@ -146,23 +150,30 @@ describe("Direct Subscription Order Isolation & ordersubcriptions Persistence", 
         orderId: 999,
         skipQrCode: true,
         deliveryCharge: 0,
+        total: 1190,
+        fullTotal: 1190,
       }),
     );
 
     expect(RetailOrderDao.createOrderSubscriptionWithTransactionDao).toHaveBeenCalledTimes(1);
-    expect(RetailOrderDao.createOrderSubscriptionWithTransactionDao).toHaveBeenCalledWith(
-      fakeConnection,
+    const subCall = RetailOrderDao.createOrderSubscriptionWithTransactionDao.mock.calls[0][1];
+    expect(subCall).toEqual(
       expect.objectContaining({
         orderId: 999,
         allocatedAmount: 61880,
         usedallocated: 61880,
+        packPrice: 1190,
+        ordCount: 52,
         remainOrdCount: 51,
         grpStatus: "Active",
       }),
     );
+    expect(subCall.allSheduleDates).toHaveLength(52);
+    expect(subCall.allSheduleDates[0]).toBe("2026-12-23");
+    expect(subCall.allSheduleDates[51]).toMatch(/^\d{4}-\d{2}-\d{2}$/);
   });
 
-  test("3-month subscription uses 12 weeks and generates QR code when 1st schedule date equals EPSD", async () => {
+  test("3-month (12-week) subscription generates exact 12 dates from backend even if calculatedOrders is omitted or 13 items", async () => {
     const req = {
       user: { id: 8, phoneNumber: "771234567" },
       body: {
@@ -192,7 +203,7 @@ describe("Direct Subscription Order Isolation & ordersubcriptions Persistence", 
           earliestDeliveryDate: "2026-12-17",
           recurringDays: ["Th"],
           validityWeeks: "12",
-          calculatedOrders: Array.from({ length: 12 }, (_, idx) => {
+          calculatedOrders: Array.from({ length: 13 }, (_, idx) => {
             const d = new Date(2026, 11, 17 + idx * 7);
             const yyyy = d.getFullYear();
             const mm = String(d.getMonth() + 1).padStart(2, "0");
@@ -224,16 +235,21 @@ describe("Direct Subscription Order Isolation & ordersubcriptions Persistence", 
         skipQrCode: false,
       }),
     );
-    expect(RetailOrderDao.createOrderSubscriptionWithTransactionDao).toHaveBeenCalledWith(
-      fakeConnection,
+    const subCall3m = RetailOrderDao.createOrderSubscriptionWithTransactionDao.mock.calls[0][1];
+    expect(subCall3m).toEqual(
       expect.objectContaining({
         orderId: 999,
         allocatedAmount: 19080,
         usedallocated: 19080,
+        packPrice: 1590,
+        ordCount: 12,
         remainOrdCount: 11,
         grpStatus: "Active",
       }),
     );
+    expect(subCall3m.allSheduleDates).toHaveLength(12);
+    expect(subCall3m.allSheduleDates[0]).toBe("2026-12-17");
+    expect(subCall3m.allSheduleDates[11]).toBe("2027-03-04");
   });
 
   test("existing non-subscription recurring order creates 1 processorder, skips QR when != EPSD, inserts ordersubcriptions without allocatedAmount, and clears cart", async () => {
@@ -404,6 +420,171 @@ describe("Direct Subscription Order Isolation & ordersubcriptions Persistence", 
         status: false,
         message: "Cash on delivery is not available for subscription orders",
       }),
+    );
+  });
+
+  test("paid subscription stores only single package price in processorders (amount, creditPaid, moneyPaid, total, fullTotal) while keeping full allocatedAmount", async () => {
+    paymentGatewayFactory.getGateway.mockReturnValue({
+      verifyPayment: jest.fn().mockResolvedValue({
+        isCompleted: true,
+        payment: { amountCents: 6138000 },
+      }),
+    });
+    customerDao.getCustomerProfileDao.mockResolvedValue([
+      {
+        id: 12,
+        creditBalance: 500,
+      },
+    ]);
+    RetailOrderDao.deductUserCreditBalanceWithTransactionDao.mockResolvedValue(true);
+
+    const req = {
+      user: { id: 12, phoneNumber: "771234567" },
+      body: {
+        cartId: 0,
+        isSubscription: true,
+        subscriptionPackageId: 12,
+        subscriptionPlan: {
+          id: "12m",
+          title: "12 Months",
+          pricePerWeek: 1190,
+          weeks: 52,
+          freeDelivery: true,
+        },
+        paymentMethod: "card",
+        paymentId: "pay_sub_partial_1",
+        grandTotal: 61880,
+        discountAmount: 0,
+        deliveryCharge: 0,
+        creditPaid: 500,
+        moneyPaid: 61380,
+        checkoutDetails: {
+          deliveryMethod: "home",
+          buildingType: "house",
+          cityName: "Colombo",
+          houseNo: "10",
+          street: "Main St",
+          scheduleType: "Once a Week",
+          earliestDeliveryDate: "2026-12-17",
+          recurringDays: ["We"],
+          validityWeeks: "52",
+          calculatedOrders: Array.from({ length: 52 }, (_, idx) => {
+            const d = new Date(2026, 11, 23 + idx * 7);
+            const yyyy = d.getFullYear();
+            const mm = String(d.getMonth() + 1).padStart(2, "0");
+            const dd = String(d.getDate()).padStart(2, "0");
+            return { index: idx + 1, label: `${idx + 1}`, date: `${yyyy}-${mm}-${dd}` };
+          }),
+        },
+      },
+    };
+    const res = {
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn(),
+    };
+
+    await orderEp.createOrder(req, res, jest.fn());
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(res.status).toHaveBeenCalledWith(201);
+    expect(RetailOrderDao.createProcessOrderWithTransactionDao).toHaveBeenCalledWith(
+      fakeConnection,
+      expect.objectContaining({
+        isPaid: 1,
+        amount: 1190,
+        creditPaid: 500,
+        moneyPaid: 690,
+        total: 1190,
+        fullTotal: 1190,
+      }),
+    );
+    expect(RetailOrderDao.createOrderSubscriptionWithTransactionDao).toHaveBeenCalledWith(
+      fakeConnection,
+      expect.objectContaining({
+        allocatedAmount: 61880,
+        usedallocated: 61880,
+        remainOrdCount: 51,
+      }),
+    );
+    expect(RetailOrderDao.deductUserCreditBalanceWithTransactionDao).toHaveBeenCalledWith(
+      fakeConnection,
+      12,
+      500,
+    );
+  });
+
+  test("full-credit subscription caps processorders.creditPaid to selected single package price while deducting full subscription total from wallet", async () => {
+    customerDao.getCustomerProfileDao.mockResolvedValue([
+      {
+        id: 13,
+        creditBalance: 70000,
+      },
+    ]);
+    RetailOrderDao.deductUserCreditBalanceWithTransactionDao.mockResolvedValue(true);
+
+    const req = {
+      user: { id: 13, phoneNumber: "771234567" },
+      body: {
+        cartId: 0,
+        isSubscription: true,
+        subscriptionPackageId: 12,
+        subscriptionPlan: {
+          id: "12m",
+          title: "12 Months",
+          pricePerWeek: 1190,
+          weeks: 52,
+          freeDelivery: true,
+        },
+        paymentMethod: "card",
+        grandTotal: 61880,
+        discountAmount: 0,
+        deliveryCharge: 0,
+        creditPaid: 61880,
+        moneyPaid: 0,
+        checkoutDetails: {
+          deliveryMethod: "home",
+          buildingType: "house",
+          cityName: "Colombo",
+          houseNo: "10",
+          street: "Main St",
+          scheduleType: "Once a Week",
+          earliestDeliveryDate: "2026-12-17",
+          recurringDays: ["We"],
+          validityWeeks: "52",
+          calculatedOrders: Array.from({ length: 52 }, (_, idx) => {
+            const d = new Date(2026, 11, 23 + idx * 7);
+            const yyyy = d.getFullYear();
+            const mm = String(d.getMonth() + 1).padStart(2, "0");
+            const dd = String(d.getDate()).padStart(2, "0");
+            return { index: idx + 1, label: `${idx + 1}`, date: `${yyyy}-${mm}-${dd}` };
+          }),
+        },
+      },
+    };
+    const res = {
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn(),
+    };
+
+    await orderEp.createOrder(req, res, jest.fn());
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(res.status).toHaveBeenCalledWith(201);
+    expect(RetailOrderDao.createProcessOrderWithTransactionDao).toHaveBeenCalledWith(
+      fakeConnection,
+      expect.objectContaining({
+        isPaid: 1,
+        amount: 1190,
+        creditPaid: 1190,
+        moneyPaid: 0,
+        total: 1190,
+        fullTotal: 1190,
+      }),
+    );
+    expect(RetailOrderDao.deductUserCreditBalanceWithTransactionDao).toHaveBeenCalledWith(
+      fakeConnection,
+      13,
+      61880,
     );
   });
 });
