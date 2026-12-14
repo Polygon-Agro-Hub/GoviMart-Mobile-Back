@@ -1,5 +1,6 @@
 const db = require("../startup/database");
 const bcrypt = require("bcrypt");
+const { INITIAL_CREDIT_LIMIT } = require("../constants/credit-limit");
 
 // Login User
 exports.loginUser = async (identifier, password) => {
@@ -374,6 +375,10 @@ exports.getUserByNicDao = async (nic) => {
 exports.signupUserDao = async (user, hashedPassword, nextId = null, existingUserId = null) => {
   try {
     const docType = String(user.docType || "").toUpperCase() === "PASS" ? "PASS" : "NIC";
+    const isWholesale = String(user.buyerType || "").trim().toLowerCase() === "wholesale";
+    const creditLimit = isWholesale
+      ? INITIAL_CREDIT_LIMIT.WHOLESALE
+      : INITIAL_CREDIT_LIMIT.RETAIL;
 
     if (existingUserId) {
       // Restore existing deleted account
@@ -399,7 +404,7 @@ exports.signupUserDao = async (user, hashedPassword, nextId = null, existingUser
           companyPhone = ?,
           nearesCity = ?,
           creditBalance = 0,
-          creditLimit = DEFAULT(creditLimit),
+          creditLimit = ?,
           isActive = 1
         WHERE id = ?
       `;
@@ -421,6 +426,7 @@ exports.signupUserDao = async (user, hashedPassword, nextId = null, existingUser
         user.companyPhoneCode || null,
         user.companyPhoneNumber || null,
         user.city || null,
+        creditLimit,
         existingUserId,
       ];
 
@@ -442,8 +448,8 @@ exports.signupUserDao = async (user, hashedPassword, nextId = null, existingUser
     // Insert brand new user
     const insertSql = `
       INSERT INTO marketplaceusers 
-      (title, firstName, lastName, phoneCode, phoneNumber, phoneCode2, phoneNumber2, buyerType, email, nic, docType, password, isMarketPlaceUser, isSubscribe, companyName, companyPhoneCode, companyPhone, cusId, nearesCity) 
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (title, firstName, lastName, phoneCode, phoneNumber, phoneCode2, phoneNumber2, buyerType, email, nic, docType, password, isMarketPlaceUser, isSubscribe, companyName, companyPhoneCode, companyPhone, cusId, nearesCity, creditLimit) 
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
 
     const insertValues = [
@@ -466,6 +472,7 @@ exports.signupUserDao = async (user, hashedPassword, nextId = null, existingUser
       user.companyPhoneNumber || null,
       nextId,
       user.city || null,
+      creditLimit,
     ];
 
     const [results] = await db.collectionofficer.promise().query(insertSql, insertValues);

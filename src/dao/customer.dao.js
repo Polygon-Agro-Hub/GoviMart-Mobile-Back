@@ -688,7 +688,7 @@ exports.deleteUserAccountDao = async (userId) => {
     await connection.query(`DELETE FROM preferlist WHERE userId = ?`, [userId]);
     await connection.query(`DELETE FROM excludelist WHERE userId = ?`, [userId]);
 
-    // 5. Update marketplaceusers record: clear personal data, keep nic, created_at, cusId, id
+    // 5. Update marketplaceusers record: clear personal data, keep nic, buyerType, created_at, cusId, id
     // and update deletedAt = NOW(), isActive = 0
     const updateQuery = `
       UPDATE marketplaceusers
@@ -700,7 +700,6 @@ exports.deleteUserAccountDao = async (userId) => {
         phoneNumber = NULL,
         phoneCode2 = NULL,
         phoneNumber2 = NULL,
-        buyerType = NULL,
         email = NULL,
         password = NULL,
         image = NULL,

@@ -4,6 +4,8 @@ exports.couponValidationSchema = Joi.object({
     coupon: Joi.string().required(),
     deliveryMethod: Joi.string().allow('home', 'pickup', 'Delivery', 'Pickup').required(),
     cartTotal: Joi.number().min(0).optional(),
+    packageTotal: Joi.number().min(0).optional(),
+    hasPackages: Joi.boolean().optional(),
     cartId: Joi.number().integer().positive().optional(),
 });
 
@@ -58,6 +60,7 @@ exports.createOrderSchema = Joi.object({
         geoLongitude: Joi.number().allow(null).optional(),
         // Coupon
         isCoupon: Joi.boolean().default(false),
+        couponId: Joi.number().integer().positive().allow(null).optional(),
         couponValue: Joi.number().min(0).default(0),
         couponType: Joi.string().allow('', null).optional(),
         couponCode: Joi.string().allow('', null).optional(),

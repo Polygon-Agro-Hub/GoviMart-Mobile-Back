@@ -1,5 +1,7 @@
 const db = require("../startup/database");
 const { getRemainingPackingTarget } = require("./packing-target.dao");
+const { markNotificationDispatched } = require("../services/notification-cache");
+const { recordDispatchedNotificationDao } = require("./notification.dao");
 
 // ============================================================================
 // NOTES
@@ -204,7 +206,8 @@ exports.getOrderPackageReviewDao = (orderIdOrProcessOrderId, userId) => {
                             mp.productPrice AS unitPrice,
                             mp.packingFee,
                             mp.serviceFee,
-                            (mp.productPrice + mp.packingFee + mp.serviceFee) AS packageTotalUnit,
+                            mp.packageFee AS packageTotalUnit ,
+                            (mp.productPrice + mp.packingFee + mp.serviceFee) AS packagenoramlUnit,
                             dfp.price AS definePackagePrice,
                             GREATEST(COALESCE(dfp.price, mp.productPrice) - mp.productPrice, 0) AS discountPerUnit
                         FROM orderpackage op
@@ -1740,12 +1743,16 @@ exports.cancelOrderDao = async ({ orderId, processOrderId, userId }) => {
         const notifMsg = `Your order #${invNoDisplay} has been cancelled successfully.`;
 
         try {
-            await run(
+            const notifInsertRes = await run(
                 connection,
                 `INSERT INTO ordernotfication (orderId, Title, message, isRead, createdAt)
                  VALUES (?, 'Order Cancelled', ?, 0, NOW())`,
                 [pOrderId, notifMsg],
             );
+            if (notifInsertRes?.insertId) {
+                markNotificationDispatched(notifInsertRes.insertId);
+                recordDispatchedNotificationDao(notifInsertRes.insertId).catch(() => {});
+            }
         } catch (notifErr) {
             console.error("❌ Error inserting ordernotfication on cancel:", notifErr);
         }
@@ -1803,14 +1810,8 @@ exports.cancelOrderDao = async ({ orderId, processOrderId, userId }) => {
                 typeof polygonNotificationService?.notifyPolygonOrderCancelled ===
                 "function"
             ) {
-                polygonNotificationService
-                    .notifyPolygonOrderCancelled(pOrderId, invNoDisplay, userId)
-                    .catch((err) => {
-                        console.warn(
-                            "⚠️ [CancelOrder] Polygon customer background notification error:",
-                            err?.message,
-                        );
-                    });
+                await polygonNotificationService
+                    .notifyPolygonOrderCancelled(pOrderId, invNoDisplay, userId);
             }
         } catch (polyErr) {
             console.warn(
@@ -2038,7 +2039,7 @@ exports.confirmOrderWithLivePricesDao = ({
                     // 4. Packages: payable total + package discount (current prices)
                     const pkgRows = await q(
                         `SELECT
-                            COALESCE(SUM((mp.productPrice + mp.packingFee + mp.serviceFee) * op.qty), 0) AS packageTotal,
+                            COALESCE(SUM(COALESCE(mp.packageFee, 0) * op.qty), 0) AS packageTotal,
                             COALESCE(SUM(GREATEST(COALESCE(dfp.price, mp.productPrice) - mp.productPrice, 0) * op.qty), 0) AS packageDiscount
                          FROM orderpackage op
                          JOIN marketplacepackages mp ON op.packageId = mp.id
@@ -2379,12 +2380,16 @@ exports.cancelOrderBeforeConfirmDao = async ({
         const notifMsg = `Your order #${invNoDisplay} has been cancelled successfully.`;
 
         try {
-            await run(
+            const notifInsertRes = await run(
                 connection,
                 `INSERT INTO ordernotfication (orderId, Title, message, isRead, createdAt)
                  VALUES (?, 'Order Cancelled', ?, 0, NOW())`,
                 [pOrderId, notifMsg],
             );
+            if (notifInsertRes?.insertId) {
+                markNotificationDispatched(notifInsertRes.insertId);
+                recordDispatchedNotificationDao(notifInsertRes.insertId).catch(() => {});
+            }
         } catch (notifErr) {
             console.error("❌ Error inserting ordernotfication on cancel:", notifErr);
         }
@@ -2442,14 +2447,8 @@ exports.cancelOrderBeforeConfirmDao = async ({
                 typeof polygonNotificationService?.notifyPolygonOrderCancelled ===
                 "function"
             ) {
-                polygonNotificationService
-                    .notifyPolygonOrderCancelled(pOrderId, invNoDisplay, userId)
-                    .catch((err) => {
-                        console.warn(
-                            "⚠️ [CancelBeforeConfirm] Polygon customer background notification error:",
-                            err?.message,
-                        );
-                    });
+                await polygonNotificationService
+                    .notifyPolygonOrderCancelled(pOrderId, invNoDisplay, userId);
             }
         } catch (polyErr) {
             console.warn(

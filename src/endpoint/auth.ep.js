@@ -17,6 +17,10 @@ const signupRequestAttempts = new Map(); // key -> array of request timestamps
 const SIGNUP_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_SIGNUP_ATTEMPTS = 5;
 
+const ACCESS_TOKEN_EXPIRY = "30d";
+const REFRESH_TOKEN_EXPIRY = "90d";
+const ACCESS_TOKEN_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
 const getSignupLockoutKeys = (email, phoneCode, phoneNumber) => {
   const keys = [];
   if (email && String(email).trim()) {
@@ -203,14 +207,19 @@ exports.login = asyncHandler(async (req, res) => {
 
     // Create JWT token
     const token = jwt.sign(payload, process.env.JWT_SECRET, {
-      expiresIn: "8h",
+      expiresIn: ACCESS_TOKEN_EXPIRY,
     });
 
     // Create Refresh Token
     const refreshToken = jwt.sign(
-      { id: result.id, email: result.email, phoneNumber: result.phoneNumber },
+      {
+        id: result.id,
+        email: result.email,
+        phoneNumber: result.phoneNumber,
+        buyerType: result.buyerType,
+      },
       process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET,
-      { expiresIn: "2d" }
+      { expiresIn: REFRESH_TOKEN_EXPIRY }
     );
 
     // Send token as HTTP-only cookie
@@ -218,7 +227,7 @@ exports.login = asyncHandler(async (req, res) => {
       httpOnly: true,
       secure: process.env.NODE_ENV === "production",
       sameSite: "Strict",
-      maxAge: 8 * 60 * 60 * 1000,
+      maxAge: ACCESS_TOKEN_MAX_AGE_MS,
     });
 
     // Send response with token
@@ -1049,7 +1058,7 @@ exports.logout = asyncHandler(async (req, res) => {
 
   if (token) {
     const { blacklistedTokens } = require("../middlewares/auth.middleware");
-    let expiresAt = Date.now() + 8 * 60 * 60 * 1000; // default 8 hours fallback
+    let expiresAt = Date.now() + ACCESS_TOKEN_MAX_AGE_MS; // default 30 days fallback
     try {
       const decoded = jwt.decode(token);
       if (decoded && decoded.exp) {
@@ -1097,14 +1106,26 @@ exports.refreshToken = asyncHandler(async (req, res) => {
     };
 
     const token = jwt.sign(payload, process.env.JWT_SECRET, {
-      expiresIn: "8h",
+      expiresIn: ACCESS_TOKEN_EXPIRY,
     });
+
+    const newRefreshToken = jwt.sign(
+      {
+        id: decoded.id,
+        email: decoded.email,
+        phoneNumber: decoded.phoneNumber,
+        buyerType: decoded.buyerType,
+      },
+      secret,
+      { expiresIn: REFRESH_TOKEN_EXPIRY }
+    );
 
     return res.status(200).json({
       success: true,
       message: "Token refreshed successfully",
       data: {
         token,
+        refreshToken: newRefreshToken,
       },
     });
   } catch (err) {

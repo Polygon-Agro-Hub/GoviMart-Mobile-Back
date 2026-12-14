@@ -1,6 +1,11 @@
 const cache = require("../cache/cache");
 
 const UNREAD_PREFIX = "govimart_unread_";
+const UNREAD_TTL_SECONDS = 60;
+const DISPATCHED_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_DISPATCHED_IDS = 10000;
+
+const dispatchedNotifIds = new Map();
 
 /**
  * Get cached unread notification count for a user.
@@ -12,12 +17,13 @@ function getUnreadCount(userId) {
 }
 
 /**
- * Set unread notification count in cache for a user.
+ * Set unread notification count in cache for a user with short TTL
+ * so external DB inserts cannot leave counts permanently stale.
  */
 function setUnreadCount(userId, count) {
   if (!userId) return;
   const safeCount = Math.max(0, parseInt(count, 10) || 0);
-  cache.set(`${UNREAD_PREFIX}${userId}`, safeCount);
+  cache.set(`${UNREAD_PREFIX}${userId}`, safeCount, UNREAD_TTL_SECONDS);
 }
 
 /**
@@ -53,10 +59,52 @@ function invalidateUnreadCount(userId) {
   cache.del(`${UNREAD_PREFIX}${userId}`);
 }
 
+/**
+ * Record a notification DB ID as already emitted via Socket.IO / Push
+ * so scheduled DB sync retries do not duplicate it.
+ */
+function markNotificationDispatched(notificationId) {
+  const id = Number(notificationId);
+  if (!id) return;
+
+  const now = Date.now();
+  dispatchedNotifIds.set(id, now);
+
+  if (dispatchedNotifIds.size > MAX_DISPATCHED_IDS) {
+    const cutoff = now - DISPATCHED_TTL_MS;
+    for (const [key, ts] of dispatchedNotifIds.entries()) {
+      if (ts < cutoff || dispatchedNotifIds.size > MAX_DISPATCHED_IDS) {
+        dispatchedNotifIds.delete(key);
+      } else {
+        break;
+      }
+    }
+  }
+}
+
+/**
+ * Check whether a notification DB ID was already dispatched recently.
+ */
+function isNotificationDispatched(notificationId) {
+  const id = Number(notificationId);
+  if (!id) return false;
+
+  const ts = dispatchedNotifIds.get(id);
+  if (!ts) return false;
+
+  if (Date.now() - ts > DISPATCHED_TTL_MS) {
+    dispatchedNotifIds.delete(id);
+    return false;
+  }
+  return true;
+}
+
 module.exports = {
   getUnreadCount,
   setUnreadCount,
   incrementUnreadCount,
   decrementUnreadCount,
   invalidateUnreadCount,
+  markNotificationDispatched,
+  isNotificationDispatched,
 };
