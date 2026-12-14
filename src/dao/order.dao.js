@@ -349,6 +349,7 @@ exports.createProcessOrderWithTransactionDao = (
             fullTotal = null,
             discount = null,
             deliveryCharge = null,
+            skipQrCode = false,
         } = processOrderData;
 
         const normalizeCouponType = (type) => {
@@ -412,7 +413,10 @@ exports.createProcessOrderWithTransactionDao = (
         // Generate invoice number on a separate connection to preserve outer tx atomicity
         generateInvoiceNumberOnPool()
             .then((invNo) => {
-                return generateAndUploadQRCode(invNo).then((qrCodeUrl) => {
+                const qrPromise = skipQrCode
+                    ? Promise.resolve(null)
+                    : generateAndUploadQRCode(invNo);
+                return qrPromise.then((qrCodeUrl) => {
                             const formattedMethod = formatMethod(paymentMethod);
                             const normalized = formattedMethod
                                 ? formattedMethod.toLowerCase()
@@ -519,6 +523,48 @@ exports.createProcessOrderWithTransactionDao = (
                 });
             })
             .catch(reject);
+    });
+};
+
+/**
+ * Insert a record into ordersubcriptions for a recurring or subscription order within a transaction.
+ */
+exports.createOrderSubscriptionWithTransactionDao = (
+    connection,
+    subscriptionData,
+) => {
+    return new Promise((resolve, reject) => {
+        const {
+            orderId,
+            lastSheduleDate,
+            allocatedAmount = null,
+            usedallocated = null,
+            remainOrdCount = 0,
+            grpStatus = "Active",
+        } = subscriptionData;
+
+        const sql = `
+            INSERT INTO ordersubcriptions (
+                orderId, lastSheduleDate, allocatedAmount, usedallocated, remainOrdCount, grpStatus
+            ) VALUES (?, ?, ?, ?, ?, ?)
+        `;
+        const values = [
+            orderId,
+            lastSheduleDate ? new Date(lastSheduleDate) : null,
+            allocatedAmount !== null && allocatedAmount !== undefined
+                ? parseFloat(allocatedAmount)
+                : null,
+            usedallocated !== null && usedallocated !== undefined
+                ? parseFloat(usedallocated)
+                : null,
+            Math.max(0, parseInt(remainOrdCount, 10) || 0),
+            grpStatus || "Active",
+        ];
+
+        connection.query(sql, values, (err, result) => {
+            if (err) return reject(err);
+            resolve(result.insertId);
+        });
     });
 };
 
@@ -1479,11 +1525,55 @@ exports.incrementCouponUsedCountWithTransactionDao = (connection, couponId) => {
             UPDATE coupon
             SET usedCount = COALESCE(usedCount, 0) + 1
             WHERE id = ?
-              AND LOWER(category) = 'vouchers'
-              AND COALESCE(allowCount, 0) > 0
-              AND COALESCE(usedCount, 0) < allowCount
+              AND LOWER(category) IN ('vouchers', 'giveaway')
+              AND COALESCE(usedCount, 0) < (
+                  CASE
+                      WHEN LOWER(category) = 'giveaway' AND COALESCE(allowCount, 0) <= 0 THEN 1
+                      ELSE COALESCE(allowCount, 0)
+                  END
+              )
         `;
         connection.query(sql, [couponId], (err, result) => {
+            if (err) return reject(err);
+            resolve({ affectedRows: result?.affectedRows || 0 });
+        });
+    });
+};
+
+/**
+ * Fetch available giveaway vouchers (category = 'Giveaway', unused and unsent)
+ */
+exports.getAvailableGiveawayVouchersDao = () => {
+    return new Promise((resolve, reject) => {
+        const sql = `
+            SELECT
+                id, category, applicatedTo, code, type, percentage, status,
+                checkLimit, priceLimit, fixDiscount, startDate, endDate,
+                allowCount, usedCount, isSended
+            FROM coupon
+            WHERE LOWER(category) IN ('giveaway', 'giveaway voucher')
+              AND COALESCE(usedCount, 0) = 0
+              AND COALESCE(isSended, 0) = 0
+        `;
+        db.collectionofficer.query(sql, [], (err, results) => {
+            if (err) return reject(err);
+            resolve(results || []);
+        });
+    });
+};
+
+/**
+ * Mark a giveaway voucher as sent (isSended = 1) after email delivery succeeds
+ */
+exports.markGiveawayVoucherSentDao = (couponId) => {
+    return new Promise((resolve, reject) => {
+        const sql = `
+            UPDATE coupon
+            SET isSended = 1
+            WHERE id = ?
+              AND COALESCE(isSended, 0) = 0
+        `;
+        db.collectionofficer.query(sql, [couponId], (err, result) => {
             if (err) return reject(err);
             resolve({ affectedRows: result?.affectedRows || 0 });
         });
