@@ -2193,6 +2193,15 @@ exports.confirmOrderWithLivePricesDao = ({
                         );
                     }
 
+                    // 7b. Reduce subscription usedallocated by 1 package price on confirmation (0 -> 1)
+                    await q(
+                        `UPDATE ordersubcriptions
+                         SET usedallocated = GREATEST(0, COALESCE(usedallocated, allocatedAmount, 0) - COALESCE(packPrice, ?))
+                         WHERE orderId = ?
+                           AND usedallocated IS NOT NULL`,
+                        [finalFullTotal, matchedOrder.actualOrderId],
+                    );
+
                     // 8. Credit balance (marketplaceusers.creditBalance)
                     const shortfall = await applyCreditChange(
                         q,
