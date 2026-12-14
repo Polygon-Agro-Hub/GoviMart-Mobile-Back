@@ -52,6 +52,36 @@ exports.getRetailOrderHistory = async (req, res) => {
     }
 };
 
+exports.getRecurringOrderDetails = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const { parentOrderId } = req.params;
+
+        const recurringOrder = await RetailOrderDao.getRecurringOrderDetailsDao(
+            parentOrderId,
+            userId,
+        );
+
+        res.status(200).json({
+            status: true,
+            message: "Recurring order details fetched successfully.",
+            recurringOrder,
+        });
+    } catch (err) {
+        console.error(
+            "❌ Error fetching recurring order details for:",
+            req.params.parentOrderId,
+            err,
+        );
+        const msg = err?.message || String(err);
+        const notFound = /not found|unauthorized|not a recurring/i.test(msg);
+        res.status(notFound ? 404 : 500).json({
+            status: false,
+            message: notFound ? msg : "Failed to fetch recurring order details.",
+        });
+    }
+};
+
 exports.getRetailOrderById = async (req, res) => {
     try {
         const { orderId } = req.params;
@@ -943,6 +973,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
                 // ── 5a. Create order ──────────────────────────────────────────
                 const orderId = await RetailOrderDao.createOrderWithTransactionDao(connection, {
                     userId,
+                    ordType: isSubscriptionOrder ? "Subcription" : "Reguler",
                     delivaryMethod: deliveryMethod,
                     centerId: centerId || null,
                     buildingType: buildingType || null,
