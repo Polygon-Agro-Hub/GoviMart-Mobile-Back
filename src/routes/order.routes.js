@@ -19,6 +19,7 @@ router.get("/order-history", authMiddleware, orderEp.getRetailOrderHistory);
 router.get("/pickup-centers", authMiddleware, orderEp.getPickupCenters);
 router.get("/delivery-cities", authMiddleware, orderEp.getDeliveryCities);
 router.get("/coupons", authMiddleware, orderEp.getAvailableCoupons);
+router.get("/recurring-order/:parentOrderId", authMiddleware, orderEp.getRecurringOrderDetails);
 router.post("/check-coupon", authMiddleware, orderEp.checkCouponAvalability);
 router.post("/create-order", authMiddleware, orderEp.createOrder);
 
