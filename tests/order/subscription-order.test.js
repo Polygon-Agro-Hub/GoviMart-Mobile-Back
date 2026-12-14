@@ -134,7 +134,7 @@ describe("Direct Subscription Order Isolation & ordersubcriptions Persistence", 
     expect(RetailOrderDao.createOrderWithTransactionDao).toHaveBeenCalledWith(
       fakeConnection,
       expect.objectContaining({
-        ordType: "Subcription",
+        ordType: "Subscription",
         sheduleType: "Once a Week",
         validityPeriod: 52,
         deliveryCharge: 0,
@@ -311,7 +311,7 @@ describe("Direct Subscription Order Isolation & ordersubcriptions Persistence", 
     expect(RetailOrderDao.createOrderWithTransactionDao).toHaveBeenCalledWith(
       fakeConnection,
       expect.objectContaining({
-        ordType: "Reguler",
+        ordType: "Regular",
       }),
     );
     expect(RetailOrderDao.createProcessOrderWithTransactionDao).toHaveBeenCalledTimes(1);
@@ -384,7 +384,7 @@ describe("Direct Subscription Order Isolation & ordersubcriptions Persistence", 
     expect(RetailOrderDao.createOrderWithTransactionDao).toHaveBeenCalledWith(
       fakeConnection,
       expect.objectContaining({
-        ordType: "Reguler",
+        ordType: "Regular",
       }),
     );
     expect(RetailOrderDao.createProcessOrderWithTransactionDao).toHaveBeenCalledTimes(1);

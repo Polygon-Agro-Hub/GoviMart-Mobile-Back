@@ -21,7 +21,7 @@ describe("Order History, View Orders & Order Packages Subscription Pricing", () 
                 {
                     orderId: 101,
                     parentOrderId: 10,
-                    ordType: "Reguler",
+                    ordType: "Regular",
                     scheduleType: "One Time",
                     validityPeriod: null,
                     fullTotal: 1690,
@@ -37,7 +37,7 @@ describe("Order History, View Orders & Order Packages Subscription Pricing", () 
                 {
                     orderId: 102,
                     parentOrderId: 11,
-                    ordType: "Subcription",
+                    ordType: "Subscription",
                     scheduleType: "Once a Week",
                     validityPeriod: 12,
                     fullTotal: 1590,
@@ -54,7 +54,7 @@ describe("Order History, View Orders & Order Packages Subscription Pricing", () 
                 {
                     orderId: 103,
                     parentOrderId: 12,
-                    ordType: "Subcription",
+                    ordType: "Subscription",
                     scheduleType: "Once a Week",
                     validityPeriod: 26,
                     fullTotal: 1490,
@@ -71,7 +71,7 @@ describe("Order History, View Orders & Order Packages Subscription Pricing", () 
                 {
                     orderId: 104,
                     parentOrderId: 13,
-                    ordType: "Subcription",
+                    ordType: "Subscription",
                     scheduleType: "Once a Week",
                     validityPeriod: 52,
                     fullTotal: 1190,
@@ -88,7 +88,7 @@ describe("Order History, View Orders & Order Packages Subscription Pricing", () 
                 {
                     orderId: 105,
                     parentOrderId: 14,
-                    ordType: "Subcription",
+                    ordType: "Subscription",
                     scheduleType: "Bi-Weekly",
                     validityPeriod: 12,
                     fullTotal: 0,
@@ -169,7 +169,7 @@ describe("Order History, View Orders & Order Packages Subscription Pricing", () 
                 [
                     {
                         parentOrderId: 50,
-                        ordType: "Subcription",
+                        ordType: "Subscription",
                         isPackage: 1,
                         scheduleType: "Once a Week",
                         validityPeriod: 26,
@@ -254,7 +254,7 @@ describe("Order History, View Orders & Order Packages Subscription Pricing", () 
                         id: 701,
                         orderId: 70,
                         validityPeriod: 52,
-                        ordType: "Subcription",
+                        ordType: "Subscription",
                         scheduleType: "Once a Week",
                     },
                 ]);
@@ -311,7 +311,7 @@ describe("Order History, View Orders & Order Packages Subscription Pricing", () 
                         id: 702,
                         orderId: 71,
                         validityPeriod: null,
-                        ordType: "Reguler",
+                        ordType: "Regular",
                         scheduleType: "One Time",
                     },
                 ]);
