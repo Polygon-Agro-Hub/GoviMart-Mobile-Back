@@ -1232,6 +1232,11 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     })();
 
                     // ── Giveaway Voucher Email Dispatch (best-effort, after commit) ──
+                    console.log(
+                        `🎁 [createOrder Giveaway] Check: orderId=${orderId}, isCoupon=${Boolean(isCoupon)}, ` +
+                        `couponId=${resolvedCouponId || "none"}, couponCode=${couponCode || "none"}, ` +
+                        `resolvedCategory=${resolvedCouponCategory || "none"}`
+                    );
                     if (
                         isCoupon &&
                         String(resolvedCouponCategory || "").toLowerCase() === "vouchers"
@@ -1239,6 +1244,9 @@ exports.createOrder = asyncHandler(async (req, res) => {
                         (async () => {
                             try {
                                 const availableVouchers = await RetailOrderDao.getAvailableGiveawayVouchersDao();
+                                console.log(
+                                    `🎁 [createOrder Giveaway] Available Giveaway vouchers (usedCount=0, isSended=0): ${Array.isArray(availableVouchers) ? availableVouchers.length : 0}`
+                                );
                                 if (!Array.isArray(availableVouchers) || availableVouchers.length === 0) {
                                     return;
                                 }
@@ -1247,7 +1255,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
                                 const customer = Array.isArray(profileRows) ? profileRows[0] : profileRows;
                                 const customerEmail = String(customer?.email || "").trim();
                                 if (!customerEmail) {
-                                    console.warn(`⚠️ [createOrder] Skipping giveaway voucher email for user ${userId}: no email on profile`);
+                                    console.warn(`⚠️ [createOrder Giveaway] Skipping email for user ${userId}: no email on profile`);
                                     return;
                                 }
 
@@ -1259,23 +1267,32 @@ exports.createOrder = asyncHandler(async (req, res) => {
                                 const selectedVoucher =
                                     availableVouchers[Math.floor(Math.random() * availableVouchers.length)];
 
-                                await giveawayVoucherEmailService.sendGiveawayVoucherEmail({
+                                console.log(
+                                    `🎁 [createOrder Giveaway] Selected voucher ${selectedVoucher.code} (id=${selectedVoucher.id}) for ${customerEmail}`
+                                );
+
+                                const mailInfo = await giveawayVoucherEmailService.sendGiveawayVoucherEmail({
                                     customerEmail,
                                     customerName,
                                     voucher: selectedVoucher,
                                 });
 
-                                await RetailOrderDao.markGiveawayVoucherSentDao(selectedVoucher.id);
+                                const markRes = await RetailOrderDao.markGiveawayVoucherSentDao(selectedVoucher.id);
                                 console.log(
-                                    `✅ [createOrder] Giveaway voucher ${selectedVoucher.code} (id=${selectedVoucher.id}) sent to ${customerEmail} and marked isSended=1`
+                                    `✅ [createOrder Giveaway] Voucher ${selectedVoucher.code} (id=${selectedVoucher.id}) sent to ${customerEmail} ` +
+                                    `(messageId=${mailInfo?.messageId || "n/a"}) and marked isSended=1 (affectedRows=${markRes?.affectedRows ?? "?"})`
                                 );
                             } catch (giveawayErr) {
                                 console.error(
-                                    "❌ [createOrder] Giveaway voucher dispatch error (non-fatal):",
-                                    giveawayErr.message
+                                    "❌ [createOrder Giveaway] Dispatch error (non-fatal):",
+                                    giveawayErr
                                 );
                             }
                         })();
+                    } else {
+                        console.log(
+                            "ℹ️ [createOrder Giveaway] Skipped: order did not use a 'Vouchers' category coupon."
+                        );
                     }
 
                     return safeRespond(201, {

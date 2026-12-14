@@ -228,24 +228,38 @@ exports.sendGiveawayVoucherEmail = async ({ customerEmail, customerName, voucher
     const validText = validUntil ? `\n- Valid until: ${validUntil}` : "";
 
     const transporter = createTransporter();
-    const info = await transporter.sendMail({
-        from: {
-            name: "Polygon",
-            address: process.env.EMAIL_FROM || process.env.EMAIL_USER,
-        },
-        to: recipient,
-        subject,
-        html,
-        text:
-            `Dear ${String(customerName || "Customer").trim() || "Customer"},\n\n` +
-            `We're excited to reward you with a special gift! Enjoy ${headline} your next order at polygon.lk.\n\n` +
-            `Your Exclusive Coupon Code: ${String(voucher.code).trim().toUpperCase()}\n\n` +
-            `Coupon Terms & Conditions:\n- Discount: ${term}${minLimitText}${pkgText}${validText}\n\n` +
-            `Thank you,\nPolygon Team`,
-        attachments,
-    });
+    console.log(
+        `📧 [GiveawayEmail] Sending voucher ${String(voucher.code).trim().toUpperCase()} to ${recipient}...`
+    );
+    try {
+        const info = await transporter.sendMail({
+            from: {
+                name: "Polygon",
+                address: process.env.EMAIL_FROM || process.env.EMAIL_USER,
+            },
+            to: recipient,
+            subject,
+            html,
+            text:
+                `Dear ${String(customerName || "Customer").trim() || "Customer"},\n\n` +
+                `We're excited to reward you with a special gift! Enjoy ${headline} your next order at polygon.lk.\n\n` +
+                `Your Exclusive Coupon Code: ${String(voucher.code).trim().toUpperCase()}\n\n` +
+                `Coupon Terms & Conditions:\n- Discount: ${term}${minLimitText}${pkgText}${validText}\n\n` +
+                `Thank you,\nPolygon Team`,
+            attachments,
+        });
 
-    return info;
+        console.log(
+            `📧 [GiveawayEmail] Mail sent to ${recipient} (messageId=${info?.messageId || "n/a"}, accepted=${JSON.stringify(info?.accepted || [])})`
+        );
+        return info;
+    } catch (err) {
+        console.error(
+            `❌ [GiveawayEmail] Failed sending voucher ${voucher.code} to ${recipient}:`,
+            err.message
+        );
+        throw err;
+    }
 };
 
 exports.buildGiveawayVoucherEmailHtml = buildGiveawayVoucherEmailHtml;

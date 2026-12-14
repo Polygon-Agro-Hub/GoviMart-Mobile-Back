@@ -1551,12 +1551,9 @@ exports.getAvailableGiveawayVouchersDao = () => {
                 checkLimit, priceLimit, fixDiscount, startDate, endDate,
                 allowCount, usedCount, isSended
             FROM coupon
-            WHERE LOWER(category) = 'giveaway'
+            WHERE LOWER(category) IN ('giveaway', 'giveaway voucher')
               AND COALESCE(usedCount, 0) = 0
               AND COALESCE(isSended, 0) = 0
-              AND (status IS NULL OR LOWER(status) IN ('enabled', 'active'))
-              AND (startDate IS NULL OR DATE(startDate) <= CURDATE())
-              AND (endDate IS NULL OR DATE(endDate) >= CURDATE())
         `;
         db.collectionofficer.query(sql, [], (err, results) => {
             if (err) return reject(err);
