@@ -973,6 +973,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
                 // ── 5a. Create order ──────────────────────────────────────────
                 const orderId = await RetailOrderDao.createOrderWithTransactionDao(connection, {
                     userId,
+                    ordType: isSubscriptionOrder ? "Subcription" : "Reguler",
                     delivaryMethod: deliveryMethod,
                     centerId: centerId || null,
                     buildingType: buildingType || null,

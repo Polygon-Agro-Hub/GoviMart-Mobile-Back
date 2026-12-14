@@ -5,15 +5,43 @@ const uploadFileToS3 = require("../middlewares/s3upload");
 const PACKAGE_VALIDITY_WEEKS = [52, 26, 13, 12]; // 12 / 6 / 3 months  => Package Subscription
 const RECURRING_VALIDITY_WEEKS = [2, 3, 4]; // weeks              => Recurring Order
 
-const resolveSubscriptionType = (scheduleType, validityPeriod) => {
+const resolveSubscriptionType = (scheduleType, validityPeriod, ordType = null) => {
     const vp = parseInt(validityPeriod, 10);
-    if (PACKAGE_VALIDITY_WEEKS.includes(vp)) return "Package";
+    const ot = String(ordType || "").trim().toLowerCase();
+    if (ot === "subcription" || ot === "subscription" || PACKAGE_VALIDITY_WEEKS.includes(vp)) {
+        return "Package";
+    }
     if (RECURRING_VALIDITY_WEEKS.includes(vp)) return "Recurring";
 
-    // fallback when validityPeriod is missing
+    // fallback when validityPeriod is missing — support any non-"One Time" recurring scheduleType
     const st = String(scheduleType || "").trim().toLowerCase();
-    if (st === "once a week" || st === "twice a week") return "Recurring";
+    if (st && st !== "one time" && st !== "one time order") return "Recurring";
     return "One Time";
+};
+
+const resolveSubscriptionPackagePrice = (
+    pkg,
+    { validityPeriod = null, ordType = null, scheduleType = null } = {},
+) => {
+    if (!pkg) return null;
+    const subscriptionType = resolveSubscriptionType(scheduleType, validityPeriod, ordType);
+    const vp = parseInt(validityPeriod, 10);
+
+    if (subscriptionType === "Package") {
+        let tierPrice = null;
+        if (vp === 12 || vp === 13) tierPrice = pkg.quarterlyPrice;
+        else if (vp === 26) tierPrice = pkg.halfYearPrice;
+        else if (vp === 52) tierPrice = pkg.annualPrice;
+        else tierPrice = pkg.packageFee;
+
+        if (tierPrice == null || tierPrice === "") return null;
+        const parsed = parseFloat(tierPrice);
+        return Number.isNaN(parsed) ? null : parsed;
+    }
+
+    if (pkg.packageFee == null || pkg.packageFee === "") return null;
+    const parsedFee = parseFloat(pkg.packageFee);
+    return Number.isNaN(parsedFee) ? null : parsedFee;
 };
 
 const buildPlanLabel = (subscriptionType, validityPeriod) => {
@@ -220,7 +248,10 @@ exports.createOrderWithTransactionDao = (connection, orderData) => {
             companycenterId,
             deliveryCharge,
             isFinalizeImdt,
+            ordType = "Reguler",
         } = orderData;
+
+        const normalizedOrdType = ordType === "Subcription" ? "Subcription" : "Reguler";
 
         // ── orders.total = fullTotal + discount ───────────────────────────────
         const parsedFullTotal = parseFloat(fullTotal) || 0;
@@ -269,15 +300,16 @@ exports.createOrderWithTransactionDao = (connection, orderData) => {
         const insertOrder = (assignCoMCenId) => {
             const sql = `
                 INSERT INTO orders (
-                    userId, orderApp, delivaryMethod, centerId, buildingType,
+                    userId, orderApp, ordType, delivaryMethod, centerId, buildingType,
                     title, fullName, phonecode1, phone1, phonecode2, phone2,
                     sheduleType, validityPeriod, selectedDays, sheduleTime,
                     isPackage, isFinalizeImdt, latitude, longitude, assignCoMCenId
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `;
             const values = [
                 userId,
                 "Marketplace",
+                normalizedOrdType,
                 formattedMethod,
                 centerId || null,
                 formattedBuildingType || null,
@@ -869,6 +901,8 @@ exports.getRetailOrderHistoryDao = async (userId) => {
             SELECT 
                 po.id AS orderId,              -- processorders.id (unique per invoice)
                 o.id AS parentOrderId,         -- orders.id (group key for recurring orders)
+                o.ordType AS ordType,
+                o.isPackage AS isPackage,
                 po.sheduleDate AS scheduleDate,
                 o.createdAt AS createdAt,
                 o.sheduleTime AS scheduleTime,
@@ -886,27 +920,23 @@ exports.getRetailOrderHistoryDao = async (userId) => {
                 os.remainOrdCount AS remainOrdCount,
                 os.allocatedAmount AS allocatedAmount,
                 os.usedallocated AS usedallocated,
-                CASE WHEN o.validityPeriod IN (12, 13, 26, 52) THEN (
-                    SELECT mp.displayName
-                    FROM processorders p2
-                    JOIN orderpackage op ON op.orderId = p2.id
-                    JOIN marketplacepackages mp ON mp.id = op.packageId
-                    WHERE p2.orderId = o.id
-                    ORDER BY p2.id ASC, op.id ASC
-                    LIMIT 1
-                ) END AS packageName,
-                CASE WHEN o.validityPeriod IN (12, 13, 26, 52) THEN (
-                    SELECT mp.packageFee
-                    FROM processorders p2
-                    JOIN orderpackage op ON op.orderId = p2.id
-                    JOIN marketplacepackages mp ON mp.id = op.packageId
-                    WHERE p2.orderId = o.id
-                    ORDER BY p2.id ASC, op.id ASC
-                    LIMIT 1
-                ) END AS packagePrice
+                mp.id AS packageId,
+                mp.displayName AS packageName,
+                mp.packageFee AS packageFee,
+                mp.quarterlyPrice AS quarterlyPrice,
+                mp.halfYearPrice AS halfYearPrice,
+                mp.annualPrice AS annualPrice
             FROM orders o
             LEFT JOIN processorders po ON o.id = po.orderId
             LEFT JOIN ordersubcriptions os ON os.orderId = o.id
+            LEFT JOIN marketplacepackages mp ON mp.id = (
+                SELECT op.packageId
+                FROM processorders p2
+                JOIN orderpackage op ON op.orderId = p2.id
+                WHERE p2.orderId = o.id
+                ORDER BY p2.id ASC, op.id ASC
+                LIMIT 1
+            )
             WHERE o.userId = ?
             ORDER BY o.createdAt DESC, po.id DESC
         `;
@@ -922,14 +952,23 @@ exports.getRetailOrderHistoryDao = async (userId) => {
                     const subscriptionType = resolveSubscriptionType(
                         order.scheduleType,
                         order.validityPeriod,
+                        order.ordType,
                     );
                     const isSubscription = subscriptionType !== "One Time";
+                    const resolvedPkgPrice = isSubscription && order.packageId
+                        ? resolveSubscriptionPackagePrice(order, {
+                            validityPeriod: order.validityPeriod,
+                            ordType: order.ordType,
+                            scheduleType: order.scheduleType,
+                        })
+                        : null;
 
                     return {
                         // processorders.id (falls back to orders.id if no processorders row yet)
                         orderId: String(order.orderId ?? order.parentOrderId),
                         // orders.id
                         parentOrderId: String(order.parentOrderId),
+                        ordType: order.ordType || "Reguler",
                         invoiceNo: order.invoiceNo ? String(order.invoiceNo) : "N/A",
                         scheduleDate: order.scheduleDate || "N/A",
                         scheduleTime: order.scheduleTime || "N/A",
@@ -956,10 +995,11 @@ exports.getRetailOrderHistoryDao = async (userId) => {
                             order.remainOrdCount != null
                                 ? parseInt(order.remainOrdCount, 10)
                                 : null,
-                        packageName: order.packageName || null,
+                        packageId: order.packageId != null ? Number(order.packageId) : null,
+                        packageName: isSubscription ? (order.packageName || null) : null,
                         packagePrice:
-                            order.packagePrice != null
-                                ? parseFloat(order.packagePrice).toFixed(2)
+                            resolvedPkgPrice != null
+                                ? resolvedPkgPrice.toFixed(2)
                                 : null,
                     };
                 });
@@ -1193,10 +1233,16 @@ exports.getOrderPackageDetailsDao = async (orderId) => {
         }
 
         const poSql = `
-            SELECT id, orderId 
-            FROM processorders 
-            WHERE id = ? OR orderId = ? 
-            ORDER BY (id = ?) DESC, sheduleDate ASC, id ASC 
+            SELECT
+                po.id,
+                po.orderId,
+                o.validityPeriod,
+                o.ordType,
+                o.sheduleType AS scheduleType
+            FROM processorders po
+            LEFT JOIN orders o ON o.id = po.orderId
+            WHERE po.id = ? OR po.orderId = ?
+            ORDER BY (po.id = ?) DESC, po.sheduleDate ASC, po.id ASC
             LIMIT 1
         `;
         db.collectionofficer.query(
@@ -1205,11 +1251,11 @@ exports.getOrderPackageDetailsDao = async (orderId) => {
             (poErr, poRows) => {
                 if (poErr) return reject(new Error("Database error: " + poErr.message));
 
-                const processOrderId = poRows?.[0]?.id || orderId;
-                const actualOrderId = poRows?.[0]?.orderId || orderId;
+                const poMeta = poRows?.[0] || {};
+                const processOrderId = poMeta.id || orderId;
+                const actualOrderId = poMeta.orderId || orderId;
 
-                // Select the raw fee components separately so we can log/inspect them,
-                // instead of only ever seeing the pre-summed total.
+                // Select the raw fee components and subscription pricing tiers separately
                 const packagesSql = `
               SELECT 
                 op.id AS orderPackageId,
@@ -1219,6 +1265,10 @@ exports.getOrderPackageDetailsDao = async (orderId) => {
                 op.packingStatus,
                 mp.displayName,
                 mp.image AS packageImage,
+                mp.packageFee AS packageFee,
+                mp.quarterlyPrice AS quarterlyPrice,
+                mp.halfYearPrice AS halfYearPrice,
+                mp.annualPrice AS annualPrice,
                 mp.packageFee AS productPrice,
                 mp.productPrice AS rawProductPrice,
                 mp.packingFee AS rawPackingFee,
@@ -1242,10 +1292,14 @@ exports.getOrderPackageDetailsDao = async (orderId) => {
                             return resolve([]);
                         }
 
-                        // Defensive check: flag any package whose price components look
-                        // suspicious (null, zero, or suspiciously uniform) so it shows up
-                        // in server logs instead of silently reaching the client.
                         packRows.forEach((p) => {
+                            const resolved = resolveSubscriptionPackagePrice(p, {
+                                validityPeriod: poMeta.validityPeriod,
+                                ordType: poMeta.ordType,
+                                scheduleType: poMeta.scheduleType,
+                            });
+                            p.productPrice = resolved != null ? resolved : 0;
+                            p.resolvedPackagePrice = resolved;
                             const rawProduct = parseFloat(p.rawProductPrice);
                             const rawPacking = parseFloat(p.rawPackingFee);
                             const rawService = parseFloat(p.rawServiceFee);
@@ -2609,6 +2663,8 @@ exports.getRecurringOrderDetailsDao = async (parentOrderId, userId) => {
     const [headRows] = await promiseDb.query(
         `SELECT
             o.id AS parentOrderId,
+            o.ordType AS ordType,
+            o.isPackage AS isPackage,
             o.sheduleType AS scheduleType,
             o.validityPeriod AS validityPeriod,
             o.selectedDays AS selectedDays,
@@ -2634,12 +2690,13 @@ exports.getRecurringOrderDetailsDao = async (parentOrderId, userId) => {
     const subscriptionType = resolveSubscriptionType(
         head.scheduleType,
         head.validityPeriod,
+        head.ordType,
     );
     if (subscriptionType === "One Time") {
         throw new Error("This is not a recurring or package subscription order");
     }
 
-    // 2. All invoices of this subscription + 3. package name/price (package only)
+    // 2. All invoices of this subscription + 3. package info from marketplacepackages
     const [[invoiceRows], [packageRows]] = await Promise.all([
         promiseDb.query(
             `SELECT
@@ -2655,9 +2712,15 @@ exports.getRecurringOrderDetailsDao = async (parentOrderId, userId) => {
              ORDER BY po.sheduleDate DESC, po.id DESC`,
             [parentOrderId, userId],
         ),
-        subscriptionType === "Package"
+        subscriptionType === "Package" || Number(head.isPackage) === 1
             ? promiseDb.query(
-                `SELECT mp.displayName AS packageName, mp.packageFee AS packagePrice
+                `SELECT
+                    mp.id AS packageId,
+                    mp.displayName AS packageName,
+                    mp.packageFee AS packageFee,
+                    mp.quarterlyPrice AS quarterlyPrice,
+                    mp.halfYearPrice AS halfYearPrice,
+                    mp.annualPrice AS annualPrice
                  FROM processorders po
                  JOIN orderpackage op ON op.orderId = po.id
                  JOIN marketplacepackages mp ON mp.id = op.packageId
@@ -2670,9 +2733,17 @@ exports.getRecurringOrderDetailsDao = async (parentOrderId, userId) => {
     ]);
 
     const pkg = packageRows && packageRows[0] ? packageRows[0] : null;
+    const resolvedPackagePrice = pkg
+        ? resolveSubscriptionPackagePrice(pkg, {
+            validityPeriod: head.validityPeriod,
+            ordType: head.ordType,
+            scheduleType: head.scheduleType,
+        })
+        : null;
 
     return {
         parentOrderId: String(head.parentOrderId),
+        ordType: head.ordType || "Reguler",
         scheduleType: head.scheduleType || null,
         subscriptionType, // "Recurring" | "Package"
         groupStatus: head.grpStatus || "Active",
@@ -2688,8 +2759,9 @@ exports.getRecurringOrderDetailsDao = async (parentOrderId, userId) => {
             head.allocatedAmount != null ? parseFloat(head.allocatedAmount) : null,
         usedAllocated:
             head.usedallocated != null ? parseFloat(head.usedallocated) : null,
+        packageId: pkg && pkg.packageId != null ? Number(pkg.packageId) : null,
         packageName: pkg ? pkg.packageName : null,
-        packagePrice: pkg && pkg.packagePrice != null ? parseFloat(pkg.packagePrice) : null,
+        packagePrice: resolvedPackagePrice,
         orders: (invoiceRows || []).map((r) => ({
             orderId: String(r.orderId),
             invoiceNo: r.invoiceNo ? String(r.invoiceNo) : "N/A",
