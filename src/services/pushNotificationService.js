@@ -205,6 +205,12 @@ async function sendPushToUser(userId, { title, body, data = {} }) {
         }
 
         // 2. Native FCM Token handling via Firebase Admin
+        if (deviceType === "ios" && /^[a-f0-9]{64}$/i.test(pushToken)) {
+          console.warn(`⚠️ [PushService] Skipping raw APNs hex token for user ${userId} (requires Expo Push Token on iOS).`);
+          results.push({ token: pushToken, success: false, error: "Raw APNs token unsupported by FCM" });
+          continue;
+        }
+
         if (fbMessaging) {
           try {
             const message = {
@@ -226,6 +232,14 @@ async function sendPushToUser(userId, { title, body, data = {} }) {
                   visibility: "public",
                 },
               },
+              apns: {
+                payload: {
+                  aps: {
+                    sound: "default",
+                    badge: 1,
+                  },
+                },
+              },
             };
 
             const response = await fbMessaging.send(message);
@@ -237,7 +251,8 @@ async function sendPushToUser(userId, { title, body, data = {} }) {
               fcmErr.code === "messaging/registration-token-not-registered" ||
               fcmErr.code === "messaging/invalid-registration-token" ||
               fcmErr.code === "messaging/mismatched-credential" ||
-              fcmErr.message?.includes("SenderId mismatch")
+              fcmErr.message?.includes("SenderId mismatch") ||
+              fcmErr.message?.includes("not a valid FCM registration token")
             ) {
               removeToken(pushToken);
             }
