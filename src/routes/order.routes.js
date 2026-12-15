@@ -20,12 +20,18 @@ router.get("/pickup-centers", authMiddleware, orderEp.getPickupCenters);
 router.get("/delivery-cities", authMiddleware, orderEp.getDeliveryCities);
 router.get("/coupons", authMiddleware, orderEp.getAvailableCoupons);
 router.get("/recurring-order/:parentOrderId", authMiddleware, orderEp.getRecurringOrderDetails);
+router.get("/pausable-dates/:orderId", authMiddleware, orderEp.getPausableDates);
+router.get("/paused-dates/:orderId", authMiddleware, orderEp.getPausedDates);
+
+router.post("/pause-orders", authMiddleware, orderEp.pauseOrders);
+router.post("/cancel-subscription", authMiddleware, orderEp.cancelSubscription);
 router.post("/check-coupon", authMiddleware, orderEp.checkCouponAvalability);
 router.post("/create-order", authMiddleware, orderEp.createOrder);
 
 router.get("/invoice/:orderId", authMiddleware, orderEp.getInvoiceByOrderId);
 router.get("/schedule-orders", authMiddleware, orderEp.getOrdersForSheduleDateEndpoint);
 router.get("/schedule-orders/:sheduleDate", authMiddleware, orderEp.getOrdersForSheduleDateEndpoint);
+router.get("/order-confirmation/subscription/:orderId/:sheduleDate", authMiddleware, orderEp.getSubscriptionDeliveryConfirmation);
 router.get("/cancel/additional-items/:orderId", authMiddleware, orderEp.getOrderCancelAdditionalItems);
 router.get("/:orderId", authMiddleware, orderEp.getRetailOrderById);
 router.get('/packages/:orderId', authMiddleware, orderEp.getOrderPackages);

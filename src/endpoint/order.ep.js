@@ -82,6 +82,93 @@ exports.getRecurringOrderDetails = async (req, res) => {
     }
 };
 
+exports.getPausableDates = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const { orderId } = req.params;
+        if(!orderId)
+            console.error("❌ error in backend: not found orderId");
+
+        const pauseInfo = await RetailOrderDao.getPausableDatesDao(orderId, userId);
+
+        res.status(200).json({
+            status: true,
+            message: "Pausable dates fetched successfully.",
+            pauseInfo,
+        });
+    } catch (err) {
+        console.error("❌ Error fetching pausable dates:", req.params.orderId, err);
+        res.status(err.statusCode || 500).json({
+            status: false,
+            message: err.statusCode ? err.message : "Failed to fetch pausable dates.",
+        });
+    }
+};
+
+exports.pauseOrders = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const { orderId, pauseDates } = req.body;
+
+        const result = await RetailOrderDao.pauseOrdersDao(orderId, userId, pauseDates);
+
+        res.status(200).json({
+            status: true,
+            message: "Orders paused successfully.",
+            data: result,
+        });
+    } catch (err) {
+        console.error("❌ Error pausing orders:", req.body?.orderId, err);
+        res.status(err.statusCode || 500).json({
+            status: false,
+            message: err.statusCode ? err.message : "Failed to pause orders.",
+        });
+    }
+};
+
+exports.getPausedDates = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const { orderId } = req.params;
+
+        const pausedData = await RetailOrderDao.getPausedDatesDao(orderId, userId);
+
+        res.status(200).json({
+            status: true,
+            message: "Paused dates fetched successfully.",
+            ...pausedData,
+            data: pausedData,
+        });
+    } catch (err) {
+        console.error("❌ Error fetching paused dates:", req.params.orderId, err);
+        res.status(err.statusCode || 500).json({
+            status: false,
+            message: err.statusCode ? err.message : "Failed to fetch paused dates.",
+        });
+    }
+};
+
+exports.cancelSubscription = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const { orderId } = req.body;
+
+        const result = await RetailOrderDao.cancelSubscriptionDao(orderId, userId);
+
+        res.status(200).json({
+            status: true,
+            message: "Subscription cancelled successfully.",
+            data: result,
+        });
+    } catch (err) {
+        console.error("❌ Error cancelling subscription:", req.body?.orderId, err);
+        res.status(err.statusCode || 500).json({
+            status: false,
+            message: err.statusCode ? err.message : "Failed to cancel subscription.",
+        });
+    }
+};
+
 exports.getRetailOrderById = async (req, res) => {
     try {
         const { orderId } = req.params;
@@ -441,6 +528,11 @@ exports.createOrder = asyncHandler(async (req, res) => {
     } = checkoutDetails;
 
     const isSubscriptionOrder = Boolean(isSubscription && subscriptionPlan);
+    const resolvedIsFinalizeImdt = isSubscriptionOrder
+        ? 1
+        : Number(isFinalizeImdt) === 1
+          ? 1
+          : 0;
     const subPackageId = Number(subscriptionPackageId || checkoutDetails?.subscriptionPackageId || 0);
 
     // Resolve active cartId if missing/0 (only for normal cart-based orders)
@@ -857,7 +949,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
     const earliestDateStr = toDateStr(earliestDateObj);
 
     // ala carte only OR package + isFinalizeImdt = 1 OR subscription order (on EPSD)
-    const isAutoConfirmType = !hasPackages || Number(isFinalizeImdt) === 1 || isSubscriptionOrder;
+    const isAutoConfirmType = !hasPackages || resolvedIsFinalizeImdt === 1 || isSubscriptionOrder;
 
     // Mirrors client: no EPSD available / package unavailable on EPSD
     const isEarliestBlocked =
@@ -996,7 +1088,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     selectedDays: effRecurringDays,
                     sheduleTime: timeSlot || null,
                     isPackage: hasPackages ? 1 : 0,
-                    isFinalizeImdt: isFinalizeImdt || 0,
+                    isFinalizeImdt: resolvedIsFinalizeImdt,
                     latitude: geoLatitude || null,
                     longitude: geoLongitude || null,
                     companycenterId: companycenterId || null,
@@ -1257,13 +1349,13 @@ exports.createOrder = asyncHandler(async (req, res) => {
                             );
 
                             // Package + isFinalizeImdt = 0 -> review/accept flow (no EPSD check)
-                            const isPackagePayToConfirmFlow = !Number(isFinalizeImdt) && hasPackages;
+                            const isPackagePayToConfirmFlow = !resolvedIsFinalizeImdt && hasPackages;
 
                             // A la carte only OR package with isFinalizeImdt = 1
-                            const isAlaCarteOrFinalizedPackage = !hasPackages || Number(isFinalizeImdt) === 1;
+                            const isAlaCarteOrFinalizedPackage = !hasPackages || resolvedIsFinalizeImdt === 1;
 
                             console.log(
-                                `[createOrder SMS] scheduled: ${scheduledDateStr}, earliest: ${earliestDateStr}, isType1: ${isType1}, isFinalizeImdt: ${isFinalizeImdt}, hasPackages: ${hasPackages}, packageFlow: ${isPackagePayToConfirmFlow}, alaCarteOrFinalized: ${isAlaCarteOrFinalizedPackage}, fullCredit: ${isFullyPaidByCredit}`
+                                `[createOrder SMS] scheduled: ${scheduledDateStr}, earliest: ${earliestDateStr}, isType1: ${isType1}, isFinalizeImdt: ${resolvedIsFinalizeImdt}, hasPackages: ${hasPackages}, packageFlow: ${isPackagePayToConfirmFlow}, alaCarteOrFinalized: ${isAlaCarteOrFinalizedPackage}, fullCredit: ${isFullyPaidByCredit}`
                             );
 
                             if (isPackagePayToConfirmFlow) {
@@ -1557,6 +1649,39 @@ exports.getOrdersForSheduleDateEndpoint = asyncHandler(async (req, res) => {
         orders: result.orders,
     });
 });
+
+const sendSubscriptionDeliveryError = (res, err, fallbackMsg) => {
+    console.error("❌ [SubscriptionDelivery] Error:", err);
+    const statusCode = err?.statusCode || (err?.message === "Invalid orderId or sheduleDate" ? 400 : 500);
+    return res.status(statusCode).json({
+        status: false,
+        message: err?.message || fallbackMsg,
+    });
+};
+
+exports.getSubscriptionDeliveryConfirmation = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const buyerType = req.user?.buyerType || "Retail";
+        const { orderId, sheduleDate } = req.params;
+        const data = await RetailOrderDao.getSubscriptionDeliveryConfirmationDao({
+            orderId,
+            sheduleDate,
+            userId,
+            buyerType,
+        });
+        if (!data) {
+            return res.status(404).json({ status: false, message: "Order not found" });
+        }
+        return res.status(200).json({ status: true, data });
+    } catch (err) {
+        return sendSubscriptionDeliveryError(
+            res,
+            err,
+            "Failed to load order confirmation",
+        );
+    }
+};
 
 /**
  * POST /api/order/pay-reminder-order
