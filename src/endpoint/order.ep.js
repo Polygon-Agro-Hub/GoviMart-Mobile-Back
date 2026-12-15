@@ -441,6 +441,11 @@ exports.createOrder = asyncHandler(async (req, res) => {
     } = checkoutDetails;
 
     const isSubscriptionOrder = Boolean(isSubscription && subscriptionPlan);
+    const resolvedIsFinalizeImdt = isSubscriptionOrder
+        ? 1
+        : Number(isFinalizeImdt) === 1
+          ? 1
+          : 0;
     const subPackageId = Number(subscriptionPackageId || checkoutDetails?.subscriptionPackageId || 0);
 
     // Resolve active cartId if missing/0 (only for normal cart-based orders)
@@ -857,7 +862,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
     const earliestDateStr = toDateStr(earliestDateObj);
 
     // ala carte only OR package + isFinalizeImdt = 1 OR subscription order (on EPSD)
-    const isAutoConfirmType = !hasPackages || Number(isFinalizeImdt) === 1 || isSubscriptionOrder;
+    const isAutoConfirmType = !hasPackages || resolvedIsFinalizeImdt === 1 || isSubscriptionOrder;
 
     // Mirrors client: no EPSD available / package unavailable on EPSD
     const isEarliestBlocked =
@@ -973,7 +978,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
                 // ── 5a. Create order ──────────────────────────────────────────
                 const orderId = await RetailOrderDao.createOrderWithTransactionDao(connection, {
                     userId,
-                    ordType: isSubscriptionOrder ? "Subcription" : "Reguler",
+                    ordType: isSubscriptionOrder ? "Subscription" : "Regular",
                     delivaryMethod: deliveryMethod,
                     centerId: centerId || null,
                     buildingType: buildingType || null,
@@ -996,7 +1001,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     selectedDays: effRecurringDays,
                     sheduleTime: timeSlot || null,
                     isPackage: hasPackages ? 1 : 0,
-                    isFinalizeImdt: isFinalizeImdt || 0,
+                    isFinalizeImdt: resolvedIsFinalizeImdt,
                     latitude: geoLatitude || null,
                     longitude: geoLongitude || null,
                     companycenterId: companycenterId || null,
@@ -1257,13 +1262,13 @@ exports.createOrder = asyncHandler(async (req, res) => {
                             );
 
                             // Package + isFinalizeImdt = 0 -> review/accept flow (no EPSD check)
-                            const isPackagePayToConfirmFlow = !Number(isFinalizeImdt) && hasPackages;
+                            const isPackagePayToConfirmFlow = !resolvedIsFinalizeImdt && hasPackages;
 
                             // A la carte only OR package with isFinalizeImdt = 1
-                            const isAlaCarteOrFinalizedPackage = !hasPackages || Number(isFinalizeImdt) === 1;
+                            const isAlaCarteOrFinalizedPackage = !hasPackages || resolvedIsFinalizeImdt === 1;
 
                             console.log(
-                                `[createOrder SMS] scheduled: ${scheduledDateStr}, earliest: ${earliestDateStr}, isType1: ${isType1}, isFinalizeImdt: ${isFinalizeImdt}, hasPackages: ${hasPackages}, packageFlow: ${isPackagePayToConfirmFlow}, alaCarteOrFinalized: ${isAlaCarteOrFinalizedPackage}, fullCredit: ${isFullyPaidByCredit}`
+                                `[createOrder SMS] scheduled: ${scheduledDateStr}, earliest: ${earliestDateStr}, isType1: ${isType1}, isFinalizeImdt: ${resolvedIsFinalizeImdt}, hasPackages: ${hasPackages}, packageFlow: ${isPackagePayToConfirmFlow}, alaCarteOrFinalized: ${isAlaCarteOrFinalizedPackage}, fullCredit: ${isFullyPaidByCredit}`
                             );
 
                             if (isPackagePayToConfirmFlow) {
