@@ -27,6 +27,8 @@ const parseScheduleDatesJson = (rawDates) => {
     }
 };
 
+exports.queryWithTx = queryWithTx;
+
 const parseDateOnlyValue = (raw) => {
     if (!raw) return null;
     if (raw instanceof Date) {
@@ -1716,6 +1718,7 @@ exports.getRetailOrderByIdDao = async (
         p.deliveryCharge AS deliveryCharge,
         p.isFinalized,
         p.isConfirmed,
+        DATE_FORMAT(DATE_ADD(os.lastSheduleDate, INTERVAL 1 DAY), '%Y-%m-%d') AS subscriptionRefundDate,
         ohf.fee AS returnHandlingFee,
         dro.note AS returnNote,
         rr.rsnEnglish AS returnReason,
@@ -1735,6 +1738,7 @@ exports.getRetailOrderByIdDao = async (
       LEFT JOIN driverreturnorders dro ON dro.drvOrderId = do_order.id
       LEFT JOIN returnreason rr ON rr.id = dro.returnReasonId
       LEFT JOIN pickuporders pko ON pko.orderId = p.id
+      LEFT JOIN ordersubcriptions os ON os.orderId = o.id
       WHERE (p.id = ? OR o.id = ?) AND o.userId = ?
       ORDER BY (p.id = ?) DESC, p.sheduleDate ASC, p.id ASC, pko.id DESC
     `;
