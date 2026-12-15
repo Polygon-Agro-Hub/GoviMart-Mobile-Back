@@ -1897,6 +1897,7 @@ const INCLUDE_PACKAGE_DISCOUNT = false;
 exports.confirmOrderWithLivePricesDao = async ({
     orderId,
     processOrderId,
+    sheduleDate = null,
     userId,
     newTotal = null,
     isPaid = null,
@@ -1929,25 +1930,143 @@ exports.confirmOrderWithLivePricesDao = async ({
 
     try {
         // 1. Lock the process order (ownership enforced via o.userId)
-        const poRows = await q(
-            connection,
-            `SELECT po.id AS processOrderId,
-                    po.orderId AS actualOrderId,
-                    po.orderId,
-                    po.invNo, po.qrCode, po.sheduleDate,
-                    po.paymentMethod, po.isPaid, po.isConfirmed, po.status,
-                    po.creditPaid, po.moneyPaid, po.amount,
-                    po.deliveryCharge, po.isCoupon, po.couponType, po.couponValue,
-                    o.ordType, o.isPackage, o.isFinalizeImdt, o.userId
-             FROM processorders po
-             INNER JOIN orders o ON o.id = po.orderId
-             WHERE ${processOrderId ? "po.id = ?" : "po.orderId = ?"}
-               AND (o.userId = ? OR ? IS NULL)
-             ORDER BY (COALESCE(po.isConfirmed, 0) = 0) DESC, po.sheduleDate ASC, po.id ASC
-             LIMIT 1
-             FOR UPDATE`,
-            [searchId, userId || null, userId || null],
-        );
+        let poRows;
+        if (!processOrderId && orderId && sheduleDate) {
+            const targetYmd = String(sheduleDate).trim().slice(0, 10);
+            poRows = await q(
+                connection,
+                `SELECT po.id AS processOrderId,
+                        po.orderId AS actualOrderId,
+                        po.orderId,
+                        po.invNo, po.qrCode, po.sheduleDate,
+                        po.paymentMethod, po.isPaid, po.isConfirmed, po.status,
+                        po.creditPaid, po.moneyPaid, po.amount,
+                        po.deliveryCharge, po.isCoupon, po.couponType, po.couponValue,
+                        o.ordType, o.isPackage, o.isFinalizeImdt, o.userId
+                 FROM processorders po
+                 INNER JOIN orders o ON o.id = po.orderId
+                 WHERE po.orderId = ?
+                   AND DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') = ?
+                   AND LOWER(TRIM(COALESCE(po.status, ''))) <> 'cancelled'
+                   AND (o.userId = ? OR ? IS NULL)
+                 ORDER BY po.id DESC
+                 LIMIT 1
+                 FOR UPDATE`,
+                [orderId, targetYmd, userId || null, userId || null],
+            );
+
+            // Recurring/subscription preview where no processorders row exists yet for target date:
+            // create it now as confirmed (isConfirmed = 1 + QR + single subscription decrement).
+            if (!poRows || poRows.length === 0) {
+                const ordRows = await q(
+                    connection,
+                    `SELECT id, userId, ordType, isPackage, delivaryMethod
+                     FROM orders
+                     WHERE id = ? AND (userId = ? OR ? IS NULL)
+                     LIMIT 1
+                     FOR UPDATE`,
+                    [orderId, userId || null, userId || null],
+                );
+                if (!ordRows || ordRows.length === 0) {
+                    throw new Error("Order not found or unauthorized");
+                }
+                const ordMeta = ordRows[0];
+                const isSubOrd = orderDao.isSubscriptionOrdType(ordMeta.ordType);
+
+                const tplRows = await q(
+                    connection,
+                    `SELECT MIN(id) AS templateId
+                     FROM processorders
+                     WHERE orderId = ?`,
+                    [orderId],
+                );
+                const templateId = tplRows?.[0]?.templateId || null;
+
+                if (isSubOrd) {
+                    await q(
+                        connection,
+                        `SELECT id FROM ordersubcriptions WHERE orderId = ? LIMIT 1 FOR UPDATE`,
+                        [orderId],
+                    );
+                }
+
+                const created = await orderDao.createProcessOrderWithTransactionDao(
+                    connection,
+                    {
+                        orderId: Number(orderId),
+                        sourceProcessOrderId: templateId,
+                        resolveFromOrder: true,
+                        progressSubscription: true,
+                        status: "Ordered",
+                        sheduleDate: targetYmd,
+                        isConfirmed: 1,
+                        skipQrCode: false,
+                        isCoupon: 0,
+                        couponId: null,
+                        couponType: null,
+                        couponValue: 0,
+                        ...(isSubOrd
+                            ? {
+                                  paymentMethod: "Card",
+                                  isPaid: 1,
+                                  deliveryCharge: 0,
+                              }
+                            : {
+                                  ...(isPaid !== null && isPaid !== undefined
+                                      ? { isPaid: Number(isPaid) }
+                                      : {}),
+                                  ...(newTotal !== null && newTotal !== undefined
+                                      ? {
+                                            amount: Number(isPaid) === 1 ? round2(newTotal) : 0,
+                                            moneyPaid: Number(isPaid) === 1 ? round2(newTotal) : 0,
+                                        }
+                                      : {}),
+                              }),
+                    },
+                );
+
+                await orderDao.ensureProcessOrderQrCodeWithTransaction(connection, {
+                    processOrderId: created.insertId,
+                    invNo: created.invNo,
+                    qrCode: created.qrCodeUrl,
+                });
+
+                await new Promise((resolve, reject) =>
+                    connection.commit((err) => (err ? reject(err) : resolve())),
+                );
+                connection.release();
+
+                return {
+                    status: true,
+                    message: "Order confirmed successfully",
+                    invNo: created.invNo,
+                    processOrderId: created.insertId,
+                    orderId: Number(orderId),
+                    createdNewProcessOrder: true,
+                    nextOrder: null,
+                };
+            }
+        } else {
+            poRows = await q(
+                connection,
+                `SELECT po.id AS processOrderId,
+                        po.orderId AS actualOrderId,
+                        po.orderId,
+                        po.invNo, po.qrCode, po.sheduleDate,
+                        po.paymentMethod, po.isPaid, po.isConfirmed, po.status,
+                        po.creditPaid, po.moneyPaid, po.amount,
+                        po.deliveryCharge, po.isCoupon, po.couponType, po.couponValue,
+                        o.ordType, o.isPackage, o.isFinalizeImdt, o.userId
+                 FROM processorders po
+                 INNER JOIN orders o ON o.id = po.orderId
+                 WHERE ${processOrderId ? "po.id = ?" : "po.orderId = ?"}
+                   AND (o.userId = ? OR ? IS NULL)
+                 ORDER BY (COALESCE(po.isConfirmed, 0) = 0) DESC, po.sheduleDate ASC, po.id ASC
+                 LIMIT 1
+                 FOR UPDATE`,
+                [searchId, userId || null, userId || null],
+            );
+        }
 
         if (!poRows || poRows.length === 0) {
             throw new Error("Order not found or unauthorized");
@@ -2075,7 +2194,6 @@ exports.confirmOrderWithLivePricesDao = async ({
 
         let paymentSql = "";
         const paymentParams = [];
-        let paidWithCard = false;
 
         if (paidFlag === 1) {
             const paidAmount =
@@ -2089,7 +2207,6 @@ exports.confirmOrderWithLivePricesDao = async ({
             paymentParams.push(paidAmount, paidMoney);
             if (paidMoney > 0) {
                 paymentSql += `, paymentMethod = 'Card'`;
-                paidWithCard = true;
             }
         }
 
@@ -2106,17 +2223,23 @@ exports.confirmOrderWithLivePricesDao = async ({
         // 7. QR code for the confirmed order
         await orderDao.ensureProcessOrderQrCodeWithTransaction(connection, po);
 
-        // 8. Create the NEXT processorders row (+ orderpackage + orderadditionalitems)
-        //    once, on this 0 -> 1 transition. Source = this (now re-priced) process order.
-        const nextOrder =
-            await orderDao.progressRecurringSubscriptionOnConfirmWithTransaction(
+        // 8. Update subscription allocation if this existing Subscription order (Order #1)
+        //    has not yet deducted its packPrice from usedallocated; never create next order here.
+        if (isSubscriptionOrder) {
+            await q(
                 connection,
-                {
-                    ...po,
-                    isConfirmed: 1,
-                    paymentMethod: paidWithCard ? "Card" : po.paymentMethod,
-                },
+                `UPDATE ordersubcriptions
+                 SET usedallocated = GREATEST(
+                     0,
+                     usedallocated - COALESCE(packPrice, 0)
+                 )
+                 WHERE orderId = ?
+                   AND usedallocated IS NOT NULL
+                   AND allocatedAmount IS NOT NULL
+                   AND usedallocated = allocatedAmount`,
+                [po.actualOrderId],
             );
+        }
 
         await new Promise((resolve, reject) =>
             connection.commit((err) => (err ? reject(err) : resolve())),
@@ -2124,6 +2247,7 @@ exports.confirmOrderWithLivePricesDao = async ({
         connection.release();
 
         return {
+            status: true,
             message: "Order confirmed successfully",
             invNo: po.invNo,
             processOrderId: poId,
@@ -2131,7 +2255,7 @@ exports.confirmOrderWithLivePricesDao = async ({
             total: newOrderTotal,
             fullTotal: newFullTotal,
             discount: newDiscount,
-            nextOrder, // { progressed, nextProcessOrderId, nextInvNo, nextScheduleDate } | { progressed:false, reason }
+            nextOrder: null,
         };
     } catch (err) {
         await new Promise((resolve) => connection.rollback(() => resolve()));

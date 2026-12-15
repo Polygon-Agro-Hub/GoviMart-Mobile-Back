@@ -1090,11 +1090,12 @@ exports.createProcessOrderWithTransactionDao = (
                         connection,
                         `UPDATE ordersubcriptions
                          SET
-                             remainOrdCount = GREATEST(
+                             usedallocated = GREATEST(
                                  0,
-                                 COALESCE(remainOrdCount, 0) - 1
+                                 usedallocated - COALESCE(packPrice, 0)
                              )
-                         WHERE orderId = ?`,
+                         WHERE orderId = ?
+                           AND usedallocated IS NOT NULL`,
                         [orderId],
                     );
                 }
@@ -3197,10 +3198,6 @@ exports.markOrderPaidDao = async (identifier, arg1 = null, arg2 = null) => {
 
                 if (!wasConfirmed && nextIsConfirmed === 1) {
                     await exports.ensureProcessOrderQrCodeWithTransaction(connection, row);
-                    await exports.progressRecurringSubscriptionOnConfirmWithTransaction(
-                        connection,
-                        row,
-                    );
                 }
             }
 
@@ -3241,6 +3238,8 @@ async function getOrdersForSheduleDate(
             o.fullName,
             o.isPackage,
             o.isFinalizeImdt,
+            o.ordType,
+            o.sheduleType,
             po.total,
             o.createdAt,
             po.id AS processOrderId,
@@ -3270,9 +3269,147 @@ async function getOrdersForSheduleDate(
         params,
     );
 
+    const normalizedOneTime = [];
+    const normalizedRecurringFromPo = [];
+
+    for (const r of rows || []) {
+        const isRecRow =
+            isSubscriptionOrdType(r.ordType) ||
+            (r.sheduleType &&
+                String(r.sheduleType).trim().toLowerCase() !== "one time");
+        const entry = {
+            ...r,
+            isRecurring: Boolean(isRecRow),
+        };
+        if (isRecRow) {
+            normalizedRecurringFromPo.push(entry);
+        } else {
+            normalizedOneTime.push(entry);
+        }
+    }
+
+    // Also evaluate active recurring / subscription schedules from ordersubcriptions
+    // (excludes paused dates and already-confirmed / cancelled deliveries)
+    const recurringMatches = [...normalizedRecurringFromPo];
+    const seenRecurringKeys = new Set(
+        normalizedRecurringFromPo.map((r) => `${r.orderId}:${r.sheduleDate}`),
+    );
+
+    if (userId) {
+        const [subRows] = await promiseDb.query(
+            `
+            SELECT
+                o.id AS orderId,
+                o.userId,
+                o.fullName,
+                o.isPackage,
+                o.isFinalizeImdt,
+                o.ordType,
+                o.sheduleType,
+                o.createdAt,
+                os.id AS subscriptionId,
+                os.packPrice,
+                os.remainOrdCount,
+                os.grpStatus,
+                CASE WHEN COALESCE(o.isPackage, 0) = 0 THEN DATE_FORMAT(?, '%Y-%m-%d') ELSE DATE_FORMAT(?, '%Y-%m-%d') END AS targetSheduleDate,
+                (
+                    SELECT p.id
+                    FROM collection_officer.processorders p
+                    WHERE p.orderId = o.id
+                      AND DATE(p.sheduleDate) = (CASE WHEN COALESCE(o.isPackage, 0) = 0 THEN DATE(?) ELSE DATE(?) END)
+                    ORDER BY p.id DESC
+                    LIMIT 1
+                ) AS isHaveProcessordrId,
+                (
+                    SELECT p.invNo
+                    FROM collection_officer.processorders p
+                    WHERE p.orderId = o.id
+                      AND DATE(p.sheduleDate) = (CASE WHEN COALESCE(o.isPackage, 0) = 0 THEN DATE(?) ELSE DATE(?) END)
+                    ORDER BY p.id DESC
+                    LIMIT 1
+                ) AS existingInvNo,
+                (
+                    SELECT COALESCE(p.isConfirmed, 0)
+                    FROM collection_officer.processorders p
+                    WHERE p.orderId = o.id
+                      AND DATE(p.sheduleDate) = (CASE WHEN COALESCE(o.isPackage, 0) = 0 THEN DATE(?) ELSE DATE(?) END)
+                    ORDER BY p.id DESC
+                    LIMIT 1
+                ) AS existingIsConfirmed,
+                (
+                    SELECT p.status
+                    FROM collection_officer.processorders p
+                    WHERE p.orderId = o.id
+                      AND DATE(p.sheduleDate) = (CASE WHEN COALESCE(o.isPackage, 0) = 0 THEN DATE(?) ELSE DATE(?) END)
+                    ORDER BY p.id DESC
+                    LIMIT 1
+                ) AS existingStatus
+            FROM collection_officer.orders o
+            INNER JOIN collection_officer.ordersubcriptions os ON o.id = os.orderId
+            WHERE o.userId = ?
+              AND LOWER(TRIM(COALESCE(os.grpStatus, 'Active'))) = 'active'
+              AND DATE(os.lastSheduleDate) >= (CASE WHEN COALESCE(o.isPackage, 0) = 0 THEN DATE(?) ELSE DATE(?) END)
+              AND os.allSheduleDates LIKE CONCAT('%"', CASE WHEN COALESCE(o.isPackage, 0) = 0 THEN DATE_FORMAT(?, '%Y-%m-%d') ELSE DATE_FORMAT(?, '%Y-%m-%d') END, '"%')
+              AND o.id NOT IN (
+                  SELECT pod.orderId
+                  FROM collection_officer.orderpauseddates pod
+                  WHERE DATE(pod.pauseDate) = (CASE WHEN COALESCE(o.isPackage, 0) = 0 THEN DATE(?) ELSE DATE(?) END)
+              )
+              AND (o.isPackage = 0 OR (o.isPackage = 1 AND o.isFinalizeImdt = 1))
+            ORDER BY o.id ASC
+            `,
+            [
+                alaCarteDate, pkgDate,
+                alaCarteDate, pkgDate,
+                alaCarteDate, pkgDate,
+                alaCarteDate, pkgDate,
+                alaCarteDate, pkgDate,
+                userId,
+                alaCarteDate, pkgDate,
+                alaCarteDate, pkgDate,
+                alaCarteDate, pkgDate,
+            ],
+        );
+
+        for (const s of subRows || []) {
+            if (Number(s.existingIsConfirmed) === 1) continue;
+            if (String(s.existingStatus || "").trim().toLowerCase() === "cancelled") continue;
+
+            const targetYmd = formatDateYmd(s.targetSheduleDate) || pkgDate;
+            const key = `${s.orderId}:${targetYmd}`;
+            if (seenRecurringKeys.has(key)) continue;
+            seenRecurringKeys.add(key);
+
+            recurringMatches.push({
+                orderId: s.orderId,
+                userId: s.userId,
+                fullName: s.fullName,
+                isPackage: s.isPackage,
+                isFinalizeImdt: s.isFinalizeImdt,
+                ordType: s.ordType || "Regular",
+                sheduleType: s.sheduleType,
+                total: s.packPrice ?? null,
+                createdAt: s.createdAt,
+                processOrderId: s.isHaveProcessordrId || null,
+                isHaveProcessordrId: s.isHaveProcessordrId || null,
+                invNo: s.existingInvNo || null,
+                sheduleDate: targetYmd,
+                status: s.existingStatus || "Ordered",
+                isFinalized: 0,
+                isConfirmed: 0,
+                isRecurring: true,
+                orderType: isSubscriptionOrdType(s.ordType)
+                    ? "subscription"
+                    : "recurring",
+            });
+        }
+    }
+
+    const combinedOrders = [...normalizedOneTime, ...recurringMatches];
+
     const resolvedOrderDate =
-        rows.length > 0 && rows[0].createdAt
-            ? new Date(rows[0].createdAt).toISOString().slice(0, 10)
+        combinedOrders.length > 0 && combinedOrders[0].createdAt
+            ? new Date(combinedOrders[0].createdAt).toISOString().slice(0, 10)
             : new Date(new Date(alaCarteDate).getTime() - 2 * 86400000)
                 .toISOString()
                 .slice(0, 10);
@@ -3281,8 +3418,8 @@ async function getOrdersForSheduleDate(
         sheduleDate: alaCarteDate,
         packageDate: pkgDate,
         orderDate: resolvedOrderDate,
-        count: rows.length,
-        orders: rows,
+        count: combinedOrders.length,
+        orders: combinedOrders,
     };
 }
 
@@ -3335,6 +3472,220 @@ async function getLatestScheduleDateForUser(userId) {
 
 exports.getOrdersForSheduleDate = getOrdersForSheduleDate;
 exports.getLatestScheduleDateForUser = getLatestScheduleDateForUser;
+
+const POPUP_ORDER_STATUS = "Ready to Confirm";
+
+const formatScheduleLabel = (rawDate) => {
+    const d = parseDateOnlyValue(rawDate);
+    if (!d) return rawDate ? String(rawDate) : "N/A";
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    return `${months[d.getMonth()]} ${String(d.getDate()).padStart(2, "0")}, ${d.getFullYear()}`;
+};
+
+const loadSubscriptionDelivery = async (promiseDb, { orderId, sheduleDate, userId }) => {
+    const targetYmd = formatDateYmd(sheduleDate);
+    if (!orderId || !targetYmd) {
+        const err = new Error("Invalid orderId or sheduleDate");
+        err.statusCode = 400;
+        throw err;
+    }
+
+    const [orderRows] = await promiseDb.query(
+        `SELECT o.id, o.userId, o.ordType, o.isPackage, o.delivaryMethod, o.sheduleTime, o.sheduleType,
+                os.id AS subscriptionId, os.packPrice, os.allocatedAmount, os.usedallocated,
+                os.remainOrdCount, os.grpStatus, os.allSheduleDates
+         FROM collection_officer.orders o
+         LEFT JOIN collection_officer.ordersubcriptions os ON os.orderId = o.id
+         WHERE o.id = ? AND o.userId = ?
+         LIMIT 1`,
+        [orderId, userId],
+    );
+    if (!orderRows || orderRows.length === 0) {
+        return { existingProcessOrderId: null, template: null, orderMeta: null };
+    }
+    const orderMeta = orderRows[0];
+
+    const [pausedRows] = await promiseDb.query(
+        `SELECT id FROM collection_officer.orderpauseddates
+         WHERE orderId = ? AND DATE(pauseDate) = DATE(?)
+         LIMIT 1`,
+        [orderId, targetYmd],
+    );
+    if (pausedRows && pausedRows.length > 0) {
+        const err = new Error("This scheduled delivery is paused.");
+        err.statusCode = 400;
+        throw err;
+    }
+
+    const [existingRows] = await promiseDb.query(
+        `SELECT id, invNo, isConfirmed, status
+         FROM collection_officer.processorders
+         WHERE orderId = ?
+           AND DATE_FORMAT(sheduleDate, '%Y-%m-%d') = ?
+           AND LOWER(TRIM(COALESCE(status, ''))) <> 'cancelled'
+         ORDER BY id DESC
+         LIMIT 1`,
+        [orderId, targetYmd],
+    );
+    const existingProcessOrderId = existingRows?.[0]?.id || null;
+
+    const [templateRows] = await promiseDb.query(
+        `SELECT p.*,
+                (
+                    SELECT d.charge
+                    FROM collection_officer.deliverycharge d
+                    WHERE LOWER(d.city) = LOWER(COALESCE(
+                        (SELECT oh.city FROM collection_officer.orderhouse oh WHERE oh.orderId = ? LIMIT 1),
+                        (SELECT oa.city FROM collection_officer.orderapartment oa WHERE oa.orderId = ? LIMIT 1)
+                    ))
+                    LIMIT 1
+                ) AS resolvedCityDeliveryCharge
+         FROM collection_officer.processorders p
+         WHERE p.id = (
+             SELECT MIN(p2.id)
+             FROM collection_officer.processorders p2
+             WHERE p2.orderId = ?
+         )
+         LIMIT 1`,
+        [orderId, orderId, orderId],
+    );
+    const template = templateRows?.[0] || null;
+
+    return {
+        existingProcessOrderId,
+        existingProcessOrder: existingRows?.[0] || null,
+        template,
+        orderMeta,
+    };
+};
+
+exports.loadSubscriptionDelivery = loadSubscriptionDelivery;
+
+exports.getSubscriptionDeliveryConfirmationDao = async ({
+    orderId,
+    sheduleDate,
+    userId,
+    buyerType = "Retail",
+}) => {
+    const promiseDb = db.collectionofficer.promise();
+    const { existingProcessOrderId, existingProcessOrder, template, orderMeta } =
+        await loadSubscriptionDelivery(promiseDb, {
+            orderId,
+            sheduleDate,
+            userId,
+        });
+
+    if (!orderMeta || (!existingProcessOrderId && !template)) {
+        return null;
+    }
+
+    const targetProcessOrderId = existingProcessOrderId || template.id;
+
+    const [orderDetails, packages, additionalItems] = await Promise.all([
+        exports.getRetailOrderByIdDao(targetProcessOrderId, userId, targetProcessOrderId),
+        exports.getOrderPackageDetailsDao(targetProcessOrderId),
+        exports.getOrderAdditionalItemsDao(targetProcessOrderId, targetProcessOrderId),
+    ]);
+
+    const scheduleLabel = formatScheduleLabel(sheduleDate);
+    const isSub = isSubscriptionOrdType(orderMeta.ordType);
+
+    if (existingProcessOrderId) {
+        const resolvedInvNo =
+            existingProcessOrder?.invNo || orderDetails?.invoiceNo || orderDetails?.invNo || null;
+        return {
+            processOrderId: existingProcessOrderId,
+            subscriptionDelivery: { orderId: Number(orderId), sheduleDate },
+            isConfirmed: Number(orderDetails?.isConfirmed) === 1,
+            invoiceNumber: resolvedInvNo,
+            statusLabel: POPUP_ORDER_STATUS,
+            schedule: {
+                date: scheduleLabel,
+                timeSlot: orderDetails?.sheduleTime || null,
+            },
+            details: {
+                invoiceNumber: resolvedInvNo,
+                statusLabel: POPUP_ORDER_STATUS,
+                scheduledDate: scheduleLabel,
+                timeSlot: orderDetails?.sheduleTime || null,
+            },
+            order: {
+                ...orderDetails,
+                processOrderId: existingProcessOrderId,
+                sheduleDate,
+                buyerType: buyerType || "Retail",
+            },
+            packages: packages || [],
+            additionalItems: additionalItems || [],
+        };
+    }
+
+    // Template preview (processorders record not created yet)
+    const isPickup =
+        String(orderMeta.delivaryMethod || "").trim().toUpperCase() === "PICKUP";
+    const resolvedDeliveryCharge = isSub || isPickup
+        ? 0
+        : round2(
+              parseFloat(
+                  template?.resolvedCityDeliveryCharge ?? template?.deliveryCharge ?? 0,
+              ) || 0,
+          );
+
+    const previewOrder = {
+        ...orderDetails,
+        id: Number(orderId),
+        processOrderId: null,
+        invoiceNo: null,
+        invNo: null,
+        sheduleDate,
+        scheduleDate: sheduleDate,
+        processStatus: "Ordered",
+        status: "Ordered",
+        isConfirmed: 0,
+        isCoupon: 0,
+        couponId: null,
+        couponType: null,
+        couponValue: 0,
+        curDlvrCharge: null,
+        deliveryCharge: resolvedDeliveryCharge,
+        buyerType: buyerType || "Retail",
+        ...(isSub
+            ? {
+                  paymentMethod: "Card",
+                  isPaid: 1,
+                  creditPaid: 0,
+                  moneyPaid: parseFloat(orderMeta.packPrice ?? orderDetails?.fullTotal ?? 0) || 0,
+                  amount: parseFloat(orderMeta.packPrice ?? orderDetails?.fullTotal ?? 0) || 0,
+              }
+            : {
+                  isPaid: 0,
+                  creditPaid: 0,
+                  moneyPaid: 0,
+                  amount: 0,
+              }),
+    };
+
+    return {
+        processOrderId: null,
+        subscriptionDelivery: { orderId: Number(orderId), sheduleDate },
+        isConfirmed: false,
+        invoiceNumber: null,
+        statusLabel: POPUP_ORDER_STATUS,
+        schedule: {
+            date: scheduleLabel,
+            timeSlot: orderDetails?.sheduleTime || null,
+        },
+        details: {
+            invoiceNumber: null,
+            statusLabel: POPUP_ORDER_STATUS,
+            scheduledDate: scheduleLabel,
+            timeSlot: orderDetails?.sheduleTime || null,
+        },
+        order: previewOrder,
+        packages: packages || [],
+        additionalItems: additionalItems || [],
+    };
+};
 
 /**
  * Updates processorders for orders paid via Payment Reminder:
@@ -3434,10 +3785,6 @@ exports.payReminderOrderDao = async ({
 
         if (!wasConfirmed && nextIsConfirmed === 1) {
             await exports.ensureProcessOrderQrCodeWithTransaction(connection, order);
-            await exports.progressRecurringSubscriptionOnConfirmWithTransaction(
-                connection,
-                order,
-            );
         }
 
         return {

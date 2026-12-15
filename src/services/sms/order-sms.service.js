@@ -190,9 +190,9 @@ const sendOrderConfirmedSms = async ({ userId, phone, invNo }) => {
 /**
  * Type 2 SMS (When order is placed with Delivery Date After E.P.S.D.):
  * Cash/Cash+Credit:
- *   "Dear Customer, You’ll receive an order confirmation request via the Polygon Platform by 8:00 AM on [Processing Date]. Please confirm your order by 6:00 PM or it will be cancelled."
+ *   "Dear Customer, You’ll receive an order confirmation request via the Polygon Platform by 8:00 AM on [Processing Date]. Please confirm your order by 11:59 PM or it will be cancelled."
  * Card:
- *   "Dear Customer, You’ll receive an order confirmation request via the Polygon Platform by 8:00 AM on [Processing Date]. Please pay by 6:00 PM to confirm your order, or it will be cancelled."
+ *   "Dear Customer, You’ll receive an order confirmation request via the Polygon Platform by 8:00 AM on [Processing Date]. Please pay by 11:59 PM to confirm your order, or it will be cancelled."
  *
  * Processing Date = delivery date - 3 (18 -> 15)
  *
@@ -214,8 +214,8 @@ const sendOrderPlacedAfterEpsdSms = async ({ userId, phone, deliveryDate, isCard
     }
 
     const message = isCardPayment
-      ? `Dear Customer, You’ll receive an order confirmation request via the Polygon Platform by 8:00 AM on ${processingDateStr}. Please pay by 6:00 PM to confirm your order, or it will be cancelled.`
-      : `Dear Customer, You’ll receive an order confirmation request via the Polygon Platform by 8:00 AM on ${processingDateStr}. Please confirm your order by 6:00 PM or it will be cancelled.`;
+      ? `Dear Customer, You’ll receive an order confirmation request via the Polygon Platform by 8:00 AM on ${processingDateStr}. Please pay by 11:59 PM to confirm your order, or it will be cancelled.`
+      : `Dear Customer, You’ll receive an order confirmation request via the Polygon Platform by 8:00 AM on ${processingDateStr}. Please confirm your order by 11:59 PM or it will be cancelled.`;
 
     return await sendSms(resolvedPhone, message);
   } catch (err) {
@@ -257,7 +257,7 @@ const sendOrderPlacedPayToConfirmSms = async ({ userId, phone, deliveryDate }) =
 /**
  * Type 2 SMS for orders (a la carte only OR package with isFinalizeImdt = 1)
  * placed after E.P.S.D. and fully paid with credit:
- * "Dear Customer, You’ll receive an order confirmation request via the Polygon Platform by 8:00 AM on [Processing Date]. Please confirm your order by 6:00 PM or it will be cancelled."
+ * "Dear Customer, You’ll receive an order confirmation request via the Polygon Platform by 8:00 AM on [Processing Date]. Please confirm your order by 11:59 PM or it will be cancelled."
  *
  * Processing Date = delivery date - 3 (18 -> 15)
  */
@@ -271,7 +271,7 @@ const sendOrderPlacedAfterEpsdCreditSms = async ({ userId, phone, deliveryDate, 
       return { success: false, error: "Missing phone number" };
     }
 
-    const message = `Dear Customer, You’ll receive an order confirmation request via the Polygon Platform by 8:00 AM on ${processingDateStr}. Please confirm your order by 6:00 PM or it will be cancelled.`;
+    const message = `Dear Customer, You’ll receive an order confirmation request via the Polygon Platform by 8:00 AM on ${processingDateStr}. Please confirm your order by 11:59 PM or it will be cancelled.`;
     return await sendSms(resolvedPhone, message);
   } catch (err) {
     console.error("❌ [Order SMS] Error in sendOrderPlacedAfterEpsdCreditSms:", err.message);

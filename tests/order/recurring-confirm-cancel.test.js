@@ -331,24 +331,9 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
     expect(poInsert.params.slice(-4)).toEqual([380, 330, 50, 180]);
   });
 
-  test("confirmOrderWithLivePricesDao generates QR for current order, finds current scheduleDate in allSheduleDates to select next date, creates next recurring order without QR, and decrements ordersubcriptions once", async () => {
-    const subRow = {
-      id: 9,
-      orderId: 400,
-      lastSheduleDate: "2027-03-04",
-      allSheduleDates: JSON.stringify(["2026-12-17", "2026-12-24", "2026-12-31"]),
-      allocatedAmount: 4770,
-      usedallocated: 4770,
-      packPrice: 1590,
-      ordCount: 3,
-      remainOrdCount: 2,
-      grpStatus: "Active",
-    };
-
-    const { executed, state } = createFakeTxEnv((sql, params, cb) => {
+  test("confirmOrderWithLivePricesDao generates QR for current order, deducts packPrice from usedallocated if not yet deducted, and NEVER creates next recurring order during confirmation", async () => {
+    const { executed, state } = createFakeTxEnv((sql, _params, cb) => {
       const clean = sql.replace(/\s+/g, " ").trim();
-      if (clean.includes("SELECT @new_inv_no")) return cb(null, [{ inv_no: "INV-802" }]);
-      if (clean.includes("generate_invoice_number")) return cb(null, []);
       if (clean.includes("FROM processorders po INNER JOIN orders o") && clean.includes("FOR UPDATE")) {
         return cb(null, [
           {
@@ -385,21 +370,6 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
       if (clean.includes("COALESCE(SUM(op.qty), 1)")) return cb(null, [{ totalQty: 1 }]);
       if (clean.startsWith("UPDATE processorders SET amount = ?")) return cb(null, { affectedRows: 1 });
       if (clean.startsWith("UPDATE processorders SET qrCode = ?")) return cb(null, { affectedRows: 1 });
-      if (clean.includes("FROM ordersubcriptions WHERE orderId = ? LIMIT 1 FOR UPDATE")) {
-        return cb(null, [subRow]);
-      }
-      if (clean.includes("DATE_FORMAT(sheduleDate, '%Y-%m-%d') = ?")) return cb(null, []);
-      if (clean.includes("FROM orders WHERE id = ? LIMIT 1")) {
-        return cb(null, [{ id: 400, userId: 55, ordType: "Subscription", isPackage: 1, delivaryMethod: "Delivery" }]);
-      }
-      if (clean.includes("FROM processorders WHERE orderId = ? ORDER BY id DESC")) {
-        return cb(null, [{ id: 801, creditPaid: 0, moneyPaid: 1590, amount: 1590, isPaid: 1, paymentMethod: "Card", deliveryCharge: 0 }]);
-      }
-      if (clean.includes("FROM orderpackage op WHERE op.orderId = ?")) {
-        return cb(null, [{ packageId: 12, qty: 1 }]);
-      }
-      if (clean.startsWith("INSERT INTO processorders")) return cb(null, { insertId: 802 });
-      if (clean.startsWith("INSERT INTO orderpackage")) return cb(null, { insertId: 99 });
       if (clean.startsWith("UPDATE ordersubcriptions SET")) return cb(null, { affectedRows: 1 });
       return cb(null, []);
     });
@@ -412,23 +382,22 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
     expect(state.committed).toBe(true);
     expect(state.rolledBack).toBe(false);
     expect(result.status).toBe(true);
-    // QR generated for confirmed order (INV-801) ONLY, never for next recurring order (INV-802)
+    expect(result.nextOrder).toBeNull();
+    // QR generated for confirmed order (INV-801) ONLY
     expect(generateAndUploadQRCode).toHaveBeenCalledTimes(1);
     expect(generateAndUploadQRCode).toHaveBeenCalledWith("INV-801", { throwOnError: true });
 
     const qrUpdate = executed.find((e) => e.sql.startsWith("UPDATE processorders SET qrCode = ?"));
     expect(qrUpdate.params).toEqual(["https://cdn.example.com/qr-INV-NEW.png", 801]);
 
-    const nextInsert = executed.find((e) => e.sql.startsWith("INSERT INTO processorders"));
-    expect(nextInsert).toBeTruthy();
-    // nextIndex = 3 - 2 = 1 => "2026-12-24", qrCode = null
-    expect(nextInsert.params[9]).toBeNull();
-    const schedDate = nextInsert.params[10];
-    const schedYmd = `${schedDate.getFullYear()}-${String(schedDate.getMonth() + 1).padStart(2, "0")}-${String(schedDate.getDate()).padStart(2, "0")}`;
-    expect(schedYmd).toBe("2026-12-24");
+    // Never creates the next scheduled order on confirmation
+    expect(executed.some((e) => e.sql.startsWith("INSERT INTO processorders"))).toBe(false);
 
+    // Deducts packPrice from usedallocated once without touching remainOrdCount
     const subUpdates = executed.filter((e) => e.sql.startsWith("UPDATE ordersubcriptions"));
     expect(subUpdates).toHaveLength(1);
+    expect(subUpdates[0].sql).toContain("usedallocated");
+    expect(subUpdates[0].sql).not.toContain("remainOrdCount");
   });
 
   test("Repeated confirmation (already confirmed / isConfirmed = 1) does not create duplicate recurring orders", async () => {
@@ -440,9 +409,12 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
       return cb(null, []);
     });
 
-    await expect(
-      packageReviewDao.confirmOrderWithLivePricesDao({ processOrderId: 801, userId: 55 }),
-    ).rejects.toThrow("This order has already been confirmed.");
+    const repeatRes = await packageReviewDao.confirmOrderWithLivePricesDao({
+      processOrderId: 801,
+      userId: 55,
+    });
+    expect(repeatRes.alreadyConfirmed).toBe(true);
+    expect(repeatRes.nextOrder).toBeNull();
 
     expect(executed.some((e) => e.sql.startsWith("INSERT INTO processorders"))).toBe(false);
     expect(executed.some((e) => e.sql.startsWith("UPDATE ordersubcriptions"))).toBe(false);
@@ -590,11 +562,9 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
     expect(env2.executed.some((e) => e.sql.includes("UPDATE marketplaceusers SET creditBalance"))).toBe(false);
   });
 
-  test("payReminderOrderDao and markOrderPaidDao lock row, generate QR if missing, and progress recurring schedule when transitioning 0 -> 1", async () => {
+  test("payReminderOrderDao locks row, generates QR if missing on 0 -> 1, and does NOT create next recurring order", async () => {
     const { executed, state } = createFakeTxEnv((sql, _params, cb) => {
       const clean = sql.replace(/\s+/g, " ").trim();
-      if (clean.includes("SELECT @new_inv_no")) return cb(null, [{ inv_no: "INV-952" }]);
-      if (clean.includes("generate_invoice_number")) return cb(null, []);
       if (clean.includes("collection_officer.processorders po") && clean.includes("FOR UPDATE")) {
         return cb(null, [
           {
@@ -620,33 +590,6 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
           },
         ]);
       }
-      if (clean.includes("FROM ordersubcriptions WHERE orderId = ? LIMIT 1 FOR UPDATE")) {
-        return cb(null, [
-          {
-            id: 21,
-            orderId: 480,
-            allSheduleDates: JSON.stringify(["2026-12-17", "2026-12-24"]),
-            packPrice: 1590,
-            allocatedAmount: 3180,
-            usedallocated: 3180,
-            ordCount: 2,
-            remainOrdCount: 1,
-            grpStatus: "Active",
-          },
-        ]);
-      }
-      if (clean.includes("DATE_FORMAT(sheduleDate, '%Y-%m-%d') = ?")) return cb(null, []);
-      if (clean.includes("FROM orders WHERE id = ? LIMIT 1")) {
-        return cb(null, [{ id: 480, userId: 88, ordType: "Subscription", isPackage: 1, delivaryMethod: "Delivery" }]);
-      }
-      if (clean.includes("FROM processorders WHERE orderId = ? ORDER BY id DESC")) {
-        return cb(null, [{ id: 951, creditPaid: 0, moneyPaid: 1590, amount: 1590, isPaid: 1, paymentMethod: "Card", deliveryCharge: 0 }]);
-      }
-      if (clean.includes("FROM orderpackage op WHERE op.orderId = ?")) {
-        return cb(null, [{ packageId: 12, qty: 1 }]);
-      }
-      if (clean.startsWith("INSERT INTO processorders")) return cb(null, { insertId: 952 });
-      if (clean.startsWith("INSERT INTO orderpackage")) return cb(null, { insertId: 199 });
       if (clean.startsWith("UPDATE")) return cb(null, { affectedRows: 1 });
       return cb(null, []);
     });
@@ -656,15 +599,13 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
     expect(state.committed).toBe(true);
     expect(generateAndUploadQRCode).toHaveBeenCalledTimes(1);
     expect(generateAndUploadQRCode).toHaveBeenCalledWith("INV-951", { throwOnError: true });
-    expect(executed.some((e) => e.sql.startsWith("INSERT INTO processorders"))).toBe(true);
-    expect(executed.some((e) => e.sql.startsWith("UPDATE ordersubcriptions"))).toBe(true);
+    expect(executed.some((e) => e.sql.startsWith("INSERT INTO processorders"))).toBe(false);
+    expect(executed.some((e) => e.sql.startsWith("UPDATE ordersubcriptions"))).toBe(false);
   });
 
-  test("markOrderPaidDao uses transaction + FOR UPDATE, generates QR on 0 -> 1, and falls back to +7 days when allSheduleDates is missing", async () => {
+  test("markOrderPaidDao uses transaction + FOR UPDATE, generates QR on 0 -> 1, and does NOT create next recurring order", async () => {
     const { executed, state } = createFakeTxEnv((sql, _params, cb) => {
       const clean = sql.replace(/\s+/g, " ").trim();
-      if (clean.includes("SELECT @new_inv_no")) return cb(null, [{ inv_no: "INV-962" }]);
-      if (clean.includes("generate_invoice_number")) return cb(null, []);
       if (clean.includes("FROM processorders po LEFT JOIN orders o") && clean.includes("FOR UPDATE")) {
         return cb(null, [
           {
@@ -690,32 +631,6 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
           },
         ]);
       }
-      if (clean.includes("FROM ordersubcriptions WHERE orderId = ? LIMIT 1 FOR UPDATE")) {
-        return cb(null, [
-          {
-            id: 22,
-            orderId: 490,
-            allSheduleDates: null,
-            packPrice: null,
-            ordCount: 4,
-            remainOrdCount: 3,
-            grpStatus: "Active",
-          },
-        ]);
-      }
-      if (clean.includes("DATE_FORMAT(sheduleDate, '%Y-%m-%d') = ?")) return cb(null, []);
-      if (clean.includes("FROM orders WHERE id = ? LIMIT 1")) {
-        return cb(null, [{ id: 490, userId: 89, ordType: "Regular", isPackage: 1, delivaryMethod: "Delivery" }]);
-      }
-      if (clean.includes("FROM processorders WHERE orderId = ? ORDER BY id DESC")) {
-        return cb(null, [{ id: 961, paymentMethod: "Card", deliveryCharge: 200 }]);
-      }
-      if (clean.includes("FROM orderpackage op") && clean.includes("marketplacepackages mp")) {
-        return cb(null, [{ packageId: 12, qty: 1, packageFee: 1690 }]);
-      }
-      if (clean.includes("FROM orderadditionalitems oai")) return cb(null, []);
-      if (clean.startsWith("INSERT INTO processorders")) return cb(null, { insertId: 962 });
-      if (clean.startsWith("INSERT INTO orderpackage")) return cb(null, { insertId: 200 });
       if (clean.startsWith("UPDATE")) return cb(null, { affectedRows: 1 });
       return cb(null, []);
     });
@@ -723,16 +638,10 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
     const ok = await orderDao.markOrderPaidDao("INV-961", 1690);
     expect(ok).toBe(true);
     expect(state.committed).toBe(true);
-
-    const nextInsert = executed.find((e) => e.sql.startsWith("INSERT INTO processorders"));
-    const d = nextInsert.params[10];
-    const ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    // 2026-12-17 + 7 days = 2026-12-24
-    expect(ymd).toBe("2026-12-24");
-    // Regular recurring next order sets isPaid = 0, amount = 0, creditPaid = 0, moneyPaid = 0, qrCode = null
-    expect(nextInsert.params[3]).toBe(0);
-    expect(nextInsert.params[4]).toBe(0);
-    expect(nextInsert.params[9]).toBeNull();
+    expect(generateAndUploadQRCode).toHaveBeenCalledTimes(1);
+    expect(generateAndUploadQRCode).toHaveBeenCalledWith("INV-961", { throwOnError: true });
+    expect(executed.some((e) => e.sql.startsWith("INSERT INTO processorders"))).toBe(false);
+    expect(executed.some((e) => e.sql.startsWith("UPDATE ordersubcriptions"))).toBe(false);
   });
 
   test("progressRecurringSubscriptionOnConfirmWithTransaction locates current confirming scheduleDate inside allSheduleDates and selects the immediately following date", async () => {
@@ -899,5 +808,233 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
     const creditUpd = executed.find((e) => e.sql.includes("UPDATE marketplaceusers SET creditBalance"));
     expect(creditUpd.params).toEqual([400, 90]);
     expect(executed.some((e) => e.sql.startsWith("UPDATE ordersubcriptions"))).toBe(false);
+  });
+
+  test("getOrdersForSheduleDate returns One Time processorders (isRecurring=false) and active unpaused recurring orders from ordersubcriptions (isRecurring=true)", async () => {
+    const promiseQueries = [
+      // 1. Existing unconfirmed One Time order
+      [
+        [
+          {
+            orderId: 610,
+            userId: 33,
+            fullName: "Alice",
+            isPackage: 0,
+            isFinalizeImdt: 0,
+            ordType: "Regular",
+            sheduleType: "One Time",
+            total: 450,
+            createdAt: "2026-12-12",
+            processOrderId: 1201,
+            invNo: "INV-1201",
+            sheduleDate: "2026-12-17",
+            status: "Ordered",
+            isFinalized: 0,
+            isConfirmed: 0,
+            orderType: "ala carte",
+          },
+        ],
+      ],
+      // 2. Recurring subscription matched via ordersubcriptions.allSheduleDates & excluded if paused
+      [
+        [
+          {
+            orderId: 611,
+            userId: 33,
+            fullName: "Alice",
+            isPackage: 1,
+            isFinalizeImdt: 1,
+            ordType: "Subscription",
+            sheduleType: "Once a Week",
+            createdAt: "2026-12-01",
+            subscriptionId: 41,
+            packPrice: 1190,
+            remainOrdCount: 10,
+            grpStatus: "Active",
+            targetSheduleDate: "2026-12-18",
+            isHaveProcessordrId: null,
+            existingInvNo: null,
+            existingIsConfirmed: null,
+            existingStatus: null,
+          },
+        ],
+      ],
+    ];
+
+    db.collectionofficer.promise = jest.fn(() => ({
+      query: jest.fn(async () => promiseQueries.shift() || [[]]),
+    }));
+
+    const out = await orderDao.getOrdersForSheduleDate("2026-12-17", 33, "2026-12-18");
+    expect(out.count).toBe(2);
+    expect(out.orders[0]).toEqual(
+      expect.objectContaining({
+        orderId: 610,
+        processOrderId: 1201,
+        isRecurring: false,
+      }),
+    );
+    expect(out.orders[1]).toEqual(
+      expect.objectContaining({
+        orderId: 611,
+        processOrderId: null,
+        isHaveProcessordrId: null,
+        sheduleDate: "2026-12-18",
+        isRecurring: true,
+        orderType: "subscription",
+      }),
+    );
+  });
+
+  test("getSubscriptionDeliveryConfirmationDao builds preview from template order when processorders row does not exist yet", async () => {
+    db.collectionofficer.promise = jest.fn(() => ({
+      query: jest.fn(async (sql) => {
+        const clean = sql.replace(/\s+/g, " ").trim();
+        if (clean.includes("FROM collection_officer.orders o")) {
+          return [[{ id: 700, userId: 44, ordType: "Subscription", isPackage: 1, delivaryMethod: "Delivery", packPrice: 1190 }]];
+        }
+        if (clean.includes("FROM collection_officer.orderpauseddates")) return [[]];
+        if (clean.includes("FROM collection_officer.processorders WHERE orderId = ? AND DATE_FORMAT")) return [[]];
+        if (clean.includes("SELECT MIN(p2.id)")) return [[{ id: 1301, deliveryCharge: 0, sheduleTime: "08:00 AM - 12:00 PM" }]];
+        return [[]];
+      }),
+    }));
+
+    const origById = orderDao.getRetailOrderByIdDao;
+    const origPkg = orderDao.getOrderPackageDetailsDao;
+    const origItems = orderDao.getOrderAdditionalItemsDao;
+
+    orderDao.getRetailOrderByIdDao = jest.fn().mockResolvedValue({
+      id: 1301,
+      orderId: 700,
+      ordType: "Subscription",
+      delivaryMethod: "Delivery",
+      sheduleTime: "08:00 AM - 12:00 PM",
+      fullTotal: 1190,
+      total: 1190,
+    });
+    orderDao.getOrderPackageDetailsDao = jest.fn().mockResolvedValue([
+      { packageId: 12, displayName: "Veggie Pack", productPrice: 1190, priceNum: 1190, packageQty: 1 },
+    ]);
+    orderDao.getOrderAdditionalItemsDao = jest.fn().mockResolvedValue([]);
+
+    try {
+      const data = await orderDao.getSubscriptionDeliveryConfirmationDao({
+        orderId: 700,
+        sheduleDate: "2026-12-18",
+        userId: 44,
+        buyerType: "Retail",
+      });
+
+      expect(data.processOrderId).toBeNull();
+      expect(data.invoiceNumber).toBeNull();
+      expect(data.isConfirmed).toBe(false);
+      expect(data.statusLabel).toBe("Ready to Confirm");
+      expect(data.subscriptionDelivery).toEqual({ orderId: 700, sheduleDate: "2026-12-18" });
+      expect(data.order.processOrderId).toBeNull();
+      expect(data.order.sheduleDate).toBe("2026-12-18");
+      expect(data.packages).toHaveLength(1);
+    } finally {
+      orderDao.getRetailOrderByIdDao = origById;
+      orderDao.getOrderPackageDetailsDao = origPkg;
+      orderDao.getOrderAdditionalItemsDao = origItems;
+    }
+  });
+
+  test("confirmOrderWithLivePricesDao creates & confirms scheduled delivery when processOrderId is null and (orderId, sheduleDate) is provided", async () => {
+    const { executed, state } = createFakeTxEnv((sql, _params, cb) => {
+      const clean = sql.replace(/\s+/g, " ").trim();
+      if (clean.includes("SELECT @new_inv_no")) return cb(null, [{ inv_no: "INV-1401" }]);
+      if (clean.includes("generate_invoice_number")) return cb(null, []);
+      if (clean.includes("FROM processorders po INNER JOIN orders o") && clean.includes("DATE_FORMAT(po.sheduleDate")) {
+        return cb(null, []);
+      }
+      if (clean.includes("FROM orders WHERE id = ? AND (userId = ? OR ? IS NULL)")) {
+        return cb(null, [{ id: 705, userId: 44, ordType: "Subscription", isPackage: 1, delivaryMethod: "Delivery" }]);
+      }
+      if (clean.includes("SELECT MIN(id) AS templateId")) return cb(null, [{ templateId: 1301 }]);
+      if (clean.includes("SELECT id FROM ordersubcriptions")) return cb(null, [{ id: 50 }]);
+      if (clean.includes("FROM orders WHERE id = ? LIMIT 1")) {
+        return cb(null, [{ id: 705, userId: 44, ordType: "Subscription", isPackage: 1, delivaryMethod: "Delivery" }]);
+      }
+      if (clean.includes("FROM processorders WHERE orderId = ? ORDER BY id DESC")) {
+        return cb(null, [{ id: 1301, creditPaid: 0, moneyPaid: 1190, amount: 1190, isPaid: 1, paymentMethod: "Card", deliveryCharge: 0 }]);
+      }
+      if (clean.includes("FROM ordersubcriptions WHERE orderId = ? LIMIT 1 FOR UPDATE")) {
+        return cb(null, [{ id: 50, orderId: 705, packPrice: 1190, allocatedAmount: 3570, usedallocated: 2380, ordCount: 3, remainOrdCount: 2, grpStatus: "Active" }]);
+      }
+      if (clean.includes("FROM orderpackage op WHERE op.orderId = ?")) return cb(null, [{ packageId: 12, qty: 1 }]);
+      if (clean.startsWith("INSERT INTO processorders")) return cb(null, { insertId: 1401 });
+      if (clean.startsWith("INSERT INTO orderpackage")) return cb(null, { insertId: 400 });
+      if (clean.startsWith("UPDATE ordersubcriptions")) return cb(null, { affectedRows: 1 });
+      return cb(null, []);
+    });
+
+    const result = await packageReviewDao.confirmOrderWithLivePricesDao({
+      orderId: 705,
+      processOrderId: null,
+      sheduleDate: "2026-12-18",
+      userId: 44,
+    });
+
+    expect(state.committed).toBe(true);
+    expect(result.status).toBe(true);
+    expect(result.processOrderId).toBe(1401);
+    expect(result.invNo).toBe("INV-1401");
+    expect(result.nextOrder).toBeNull();
+    expect(generateAndUploadQRCode).toHaveBeenCalledWith("INV-1401");
+    expect(executed.filter((e) => e.sql.startsWith("INSERT INTO processorders"))).toHaveLength(1);
+    const subUpd = executed.find((e) => e.sql.startsWith("UPDATE ordersubcriptions"));
+    expect(subUpd).toBeTruthy();
+    expect(subUpd.sql).toContain("usedallocated");
+    expect(subUpd.sql).toContain("remainOrdCount");
+  });
+
+  test("confirmOrderWithLivePricesDao creates & confirms missing Regular (isPackage=1) recurring delivery via shared flow, deducting packPrice from usedallocated without decrementing remainOrdCount", async () => {
+    const { executed, state } = createFakeTxEnv((sql, _params, cb) => {
+      const clean = sql.replace(/\s+/g, " ").trim();
+      if (clean.includes("SELECT @new_inv_no")) return cb(null, [{ inv_no: "INV-1501" }]);
+      if (clean.includes("generate_invoice_number")) return cb(null, []);
+      if (clean.includes("FROM processorders po INNER JOIN orders o") && clean.includes("DATE_FORMAT(po.sheduleDate")) {
+        return cb(null, []);
+      }
+      if (clean.includes("FROM orders WHERE id = ? AND (userId = ? OR ? IS NULL)")) {
+        return cb(null, [{ id: 710, userId: 45, ordType: "Regular", isPackage: 1, delivaryMethod: "Delivery" }]);
+      }
+      if (clean.includes("SELECT MIN(id) AS templateId")) return cb(null, [{ templateId: 1310 }]);
+      if (clean.includes("FROM orders WHERE id = ? LIMIT 1")) {
+        return cb(null, [{ id: 710, userId: 45, ordType: "Regular", isPackage: 1, delivaryMethod: "Delivery" }]);
+      }
+      if (clean.includes("FROM processorders WHERE orderId = ? ORDER BY id DESC")) {
+        return cb(null, [{ id: 1310, paymentMethod: "Cash", deliveryCharge: 200 }]);
+      }
+      if (clean.includes("FROM orderpackage op") && clean.includes("marketplacepackages mp")) {
+        return cb(null, [{ packageId: 12, qty: 1, packageFee: 1690 }]);
+      }
+      if (clean.includes("FROM orderadditionalitems oai")) return cb(null, []);
+      if (clean.startsWith("INSERT INTO processorders")) return cb(null, { insertId: 1501 });
+      if (clean.startsWith("INSERT INTO orderpackage")) return cb(null, { insertId: 410 });
+      if (clean.startsWith("UPDATE ordersubcriptions")) return cb(null, { affectedRows: 1 });
+      return cb(null, []);
+    });
+
+    const result = await packageReviewDao.confirmOrderWithLivePricesDao({
+      orderId: 710,
+      processOrderId: null,
+      sheduleDate: "2026-12-18",
+      userId: 45,
+    });
+
+    expect(state.committed).toBe(true);
+    expect(result.status).toBe(true);
+    expect(result.processOrderId).toBe(1501);
+    expect(result.invNo).toBe("INV-1501");
+    expect(result.nextOrder).toBeNull();
+    expect(generateAndUploadQRCode).toHaveBeenCalledWith("INV-1501");
+    expect(executed.filter((e) => e.sql.startsWith("INSERT INTO processorders"))).toHaveLength(1);
+    const subUpd = executed.find((e) => e.sql.startsWith("UPDATE ordersubcriptions"));
+    expect(subUpd).toBeTruthy();
+    expect(subUpd.sql).toContain("usedallocated");
+    expect(subUpd.sql).not.toContain("remainOrdCount");
   });
 });

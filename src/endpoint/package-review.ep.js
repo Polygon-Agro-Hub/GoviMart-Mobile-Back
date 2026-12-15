@@ -315,7 +315,7 @@ exports.cancelPackageOrder = asyncHandler(async (req, res) => {
 exports.confirmOrderWithLivePrices = asyncHandler(async (req, res) => {
     // Open to both Retail and Wholesale users – no ensureRetailUser check here.
     const userId = getUserId(req);
-    const { orderId, processOrderId, newTotal, isPaid = null, amount = null, moneyPaid = null } = req.body;
+    const { orderId, processOrderId, sheduleDate = null, newTotal, isPaid = null, amount = null, moneyPaid = null } = req.body;
 
     if (!orderId && !processOrderId) {
         return res.status(400).json({
@@ -328,6 +328,7 @@ exports.confirmOrderWithLivePrices = asyncHandler(async (req, res) => {
         const result = await packageReviewDao.confirmOrderWithLivePricesDao({
             orderId,
             processOrderId,
+            sheduleDate,
             userId,
             newTotal: amount || moneyPaid || newTotal,
             isPaid,

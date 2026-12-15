@@ -1563,6 +1563,39 @@ exports.getOrdersForSheduleDateEndpoint = asyncHandler(async (req, res) => {
     });
 });
 
+const sendSubscriptionDeliveryError = (res, err, fallbackMsg) => {
+    console.error("❌ [SubscriptionDelivery] Error:", err);
+    const statusCode = err?.statusCode || (err?.message === "Invalid orderId or sheduleDate" ? 400 : 500);
+    return res.status(statusCode).json({
+        status: false,
+        message: err?.message || fallbackMsg,
+    });
+};
+
+exports.getSubscriptionDeliveryConfirmation = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const buyerType = req.user?.buyerType || "Retail";
+        const { orderId, sheduleDate } = req.params;
+        const data = await RetailOrderDao.getSubscriptionDeliveryConfirmationDao({
+            orderId,
+            sheduleDate,
+            userId,
+            buyerType,
+        });
+        if (!data) {
+            return res.status(404).json({ status: false, message: "Order not found" });
+        }
+        return res.status(200).json({ status: true, data });
+    } catch (err) {
+        return sendSubscriptionDeliveryError(
+            res,
+            err,
+            "Failed to load order confirmation",
+        );
+    }
+};
+
 /**
  * POST /api/order/pay-reminder-order
  * Updates processorders when customer pays via payment reminder:
