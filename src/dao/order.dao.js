@@ -714,8 +714,23 @@ const resolveOrderTypeAndPricingWithTransaction = async (
     let resolvedDeliveryCharge = 0;
     if (deliveryCharge !== null && deliveryCharge !== undefined) {
         resolvedDeliveryCharge = round2(parseFloat(deliveryCharge) || 0);
-    } else if (!isPickup && sourcePo) {
-        resolvedDeliveryCharge = round2(parseFloat(sourcePo.deliveryCharge) || 0);
+    } else if (!isPickup) {
+        const dcRows = await queryWithTx(
+            connection,
+            `SELECT d.charge
+             FROM deliverycharge d
+             WHERE LOWER(d.city) = LOWER(COALESCE(
+                 (SELECT oh.city FROM orderhouse oh WHERE oh.orderId = ? LIMIT 1),
+                 (SELECT oa.city FROM orderapartment oa WHERE oa.orderId = ? LIMIT 1)
+             ))
+             LIMIT 1`,
+            [orderId, orderId],
+        );
+        if (dcRows && dcRows.length > 0 && dcRows[0]?.charge != null) {
+            resolvedDeliveryCharge = round2(parseFloat(dcRows[0].charge) || 0);
+        } else if (sourcePo) {
+            resolvedDeliveryCharge = round2(parseFloat(sourcePo.deliveryCharge) || 0);
+        }
     }
 
     let packagePrice = 0;

@@ -211,6 +211,9 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
             { id: 600, paymentMethod: "Cash", deliveryCharge: 250 },
           ]);
         }
+        if (clean.includes("FROM deliverycharge d")) {
+          return cb(null, []);
+        }
         if (clean.includes("FROM orderpackage op") && clean.includes("marketplacepackages mp")) {
           return cb(null, [{ packageId: 15, qty: 1, packageFee: 1500 }]);
         }
@@ -805,6 +808,60 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
     expect(prog.progressed).toBe(true);
     expect(prog.nextScheduleDate).toBe("2026-12-31");
     expect(prog.nextProcessOrderId).toBe(1003);
+  });
+
+  test("Regular recurring order resolves deliveryCharge from deliverycharge table by orderhouse/orderapartment city when available", async () => {
+    const executed = [];
+    const mainConn = {
+      query: jest.fn((sql, params, cb) => {
+        const clean = sql.replace(/\s+/g, " ").trim();
+        executed.push({ sql: clean, params });
+
+        if (clean.includes("FROM orders WHERE id = ?")) {
+          return cb(null, [
+            { id: 520, userId: 11, ordType: "Regular", isPackage: 0, delivaryMethod: "Delivery" },
+          ]);
+        }
+        if (clean.includes("FROM processorders WHERE orderId = ?")) {
+          return cb(null, [
+            { id: 1100, paymentMethod: "Cash", deliveryCharge: 0 },
+          ]);
+        }
+        if (clean.includes("FROM deliverycharge d")) {
+          return cb(null, [{ charge: 350 }]);
+        }
+        if (clean.includes("FROM orderadditionalitems oai")) {
+          return cb(null, [
+            { productId: 40, qty: 1, unit: "kg", normalPrice: 800, discountedPrice: 700, discount: 100, unitType: "kg" },
+          ]);
+        }
+        if (clean.startsWith("INSERT INTO processorders")) return cb(null, { insertId: 1101 });
+        if (clean.startsWith("INSERT INTO orderadditionalitems")) return cb(null, { insertId: 911 });
+        return cb(null, []);
+      }),
+    };
+
+    db.collectionofficer.getConnection.mockImplementation((cb) => {
+      cb(null, {
+        release: jest.fn(),
+        query: jest.fn((sql, _params, cb2) => {
+          if (sql.includes("SELECT @new_inv_no")) return cb2(null, [{ inv_no: "INV-1101" }]);
+          return cb2(null, []);
+        }),
+      });
+    });
+
+    await orderDao.createProcessOrderWithTransactionDao(mainConn, {
+      orderId: 520,
+      sourceProcessOrderId: 1100,
+      resolveFromOrder: true,
+      sheduleDate: "2026-12-31",
+      skipQrCode: true,
+    });
+
+    const poInsert = executed.find((e) => e.sql.startsWith("INSERT INTO processorders"));
+    // 1kg @ 800 normal + 350 delivery = 1150; 1kg @ 700 disc + 350 = 1050; discount = 100; deliveryCharge = 350
+    expect(poInsert.params.slice(-4)).toEqual([1150, 1050, 100, 350]);
   });
 
   test("cancelOrderDao on subscription order refunds only separately paid additional items above packPrice", async () => {
