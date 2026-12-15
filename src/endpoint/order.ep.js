@@ -126,6 +126,49 @@ exports.pauseOrders = async (req, res) => {
     }
 };
 
+exports.getPausedDates = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const { orderId } = req.params;
+
+        const pausedData = await RetailOrderDao.getPausedDatesDao(orderId, userId);
+
+        res.status(200).json({
+            status: true,
+            message: "Paused dates fetched successfully.",
+            ...pausedData,
+            data: pausedData,
+        });
+    } catch (err) {
+        console.error("❌ Error fetching paused dates:", req.params.orderId, err);
+        res.status(err.statusCode || 500).json({
+            status: false,
+            message: err.statusCode ? err.message : "Failed to fetch paused dates.",
+        });
+    }
+};
+
+exports.cancelSubscription = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const { orderId } = req.body;
+
+        const result = await RetailOrderDao.cancelSubscriptionDao(orderId, userId);
+
+        res.status(200).json({
+            status: true,
+            message: "Subscription cancelled successfully.",
+            data: result,
+        });
+    } catch (err) {
+        console.error("❌ Error cancelling subscription:", req.body?.orderId, err);
+        res.status(err.statusCode || 500).json({
+            status: false,
+            message: err.statusCode ? err.message : "Failed to cancel subscription.",
+        });
+    }
+};
+
 exports.getRetailOrderById = async (req, res) => {
     try {
         const { orderId } = req.params;

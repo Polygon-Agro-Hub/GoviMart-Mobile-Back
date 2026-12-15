@@ -1037,4 +1037,130 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
     expect(subUpd.sql).toContain("usedallocated");
     expect(subUpd.sql).not.toContain("remainOrdCount");
   });
+
+  test("getPausedDatesDao retrieves orderpauseddates records and computes nextOrderDate + confirmDate (nextOrderDate - 3 days)", async () => {
+    const promiseQueries = [
+      [
+        [
+          {
+            orderId: 800,
+            grpStatus: "Paused",
+            allSheduleDates: JSON.stringify([
+              "2026-12-23",
+              "2026-12-30",
+              "2027-01-06",
+              "2027-01-13",
+              "2027-01-20",
+            ]),
+            lastSheduleDate: "2027-01-20",
+          },
+        ],
+      ],
+      [
+        [
+          { id: 1, orderId: 800, pauseDate: "2026-12-23" },
+          { id: 2, orderId: 800, pauseDate: "2026-12-30" },
+          { id: 3, orderId: 800, pauseDate: "2027-01-06" },
+        ],
+      ],
+    ];
+    db.collectionofficer.promise = jest.fn(() => ({
+      query: jest.fn(async () => promiseQueries.shift() || [[]]),
+    }));
+
+    const out = await orderDao.getPausedDatesDao(800, 33);
+    expect(out.groupStatus).toBe("Paused");
+    expect(out.pausedDates).toEqual(["2026-12-23", "2026-12-30", "2027-01-06"]);
+    expect(out.records).toHaveLength(3);
+    expect(out.nextOrderDate).toBe("2027-01-13");
+    expect(out.confirmDate).toBe("2027-01-10");
+  });
+
+  test("getPausedDatesDao returns null nextOrderDate and confirmDate when paused until final delivery date", async () => {
+    const promiseQueries = [
+      [
+        [
+          {
+            orderId: 801,
+            grpStatus: "Paused",
+            allSheduleDates: JSON.stringify([
+              "2026-12-23",
+              "2026-12-30",
+              "2027-01-06",
+            ]),
+            lastSheduleDate: "2027-01-06",
+          },
+        ],
+      ],
+      [
+        [
+          { id: 4, orderId: 801, pauseDate: "2026-12-23" },
+          { id: 5, orderId: 801, pauseDate: "2026-12-30" },
+          { id: 6, orderId: 801, pauseDate: "2027-01-06" },
+        ],
+      ],
+    ];
+    db.collectionofficer.promise = jest.fn(() => ({
+      query: jest.fn(async () => promiseQueries.shift() || [[]]),
+    }));
+
+    const out = await orderDao.getPausedDatesDao(801, 33);
+    expect(out.groupStatus).toBe("Paused");
+    expect(out.nextOrderDate).toBeNull();
+    expect(out.confirmDate).toBeNull();
+  });
+
+  test("cancelSubscriptionDao updates ordersubcriptions grpStatus to Cancelled and sets cancelFee = 2000 inside transaction", async () => {
+    const queries = [];
+    const mockConn = {
+      beginTransaction: jest.fn().mockResolvedValue(undefined),
+      commit: jest.fn().mockResolvedValue(undefined),
+      rollback: jest.fn().mockResolvedValue(undefined),
+      release: jest.fn(),
+      query: jest.fn(async (sql, params) => {
+        const clean = sql.replace(/\s+/g, " ").trim();
+        queries.push({ sql: clean, params });
+        if (clean.includes("FROM orders o JOIN ordersubcriptions os")) {
+          return [[{ orderId: 900, grpStatus: "Active" }]];
+        }
+        return [{ affectedRows: 1 }];
+      }),
+    };
+    db.collectionofficer.promise = jest.fn(() => ({
+      getConnection: jest.fn(async () => mockConn),
+    }));
+
+    const out = await orderDao.cancelSubscriptionDao(900, 33);
+    expect(out).toEqual({
+      orderId: "900",
+      status: "Cancelled",
+      grpStatus: "Cancelled",
+      cancelFee: 2000,
+    });
+    expect(mockConn.commit).toHaveBeenCalledTimes(1);
+    expect(mockConn.rollback).not.toHaveBeenCalled();
+
+    const upd = queries.find((q) => q.sql.startsWith("UPDATE ordersubcriptions"));
+    expect(upd).toBeTruthy();
+    expect(upd.params).toEqual(["Cancelled", 2000, 900]);
+  });
+
+  test("cancelSubscriptionDao rejects already Cancelled or Finished subscription with 409 and rolls back", async () => {
+    const mockConn = {
+      beginTransaction: jest.fn().mockResolvedValue(undefined),
+      commit: jest.fn().mockResolvedValue(undefined),
+      rollback: jest.fn().mockResolvedValue(undefined),
+      release: jest.fn(),
+      query: jest.fn(async () => [[{ orderId: 901, grpStatus: "Finished" }]]),
+    };
+    db.collectionofficer.promise = jest.fn(() => ({
+      getConnection: jest.fn(async () => mockConn),
+    }));
+
+    await expect(orderDao.cancelSubscriptionDao(901, 33)).rejects.toMatchObject({
+      statusCode: 409,
+    });
+    expect(mockConn.rollback).toHaveBeenCalledTimes(1);
+    expect(mockConn.commit).not.toHaveBeenCalled();
+  });
 });

@@ -21,8 +21,10 @@ router.get("/delivery-cities", authMiddleware, orderEp.getDeliveryCities);
 router.get("/coupons", authMiddleware, orderEp.getAvailableCoupons);
 router.get("/recurring-order/:parentOrderId", authMiddleware, orderEp.getRecurringOrderDetails);
 router.get("/pausable-dates/:orderId", authMiddleware, orderEp.getPausableDates);
+router.get("/paused-dates/:orderId", authMiddleware, orderEp.getPausedDates);
 
 router.post("/pause-orders", authMiddleware, orderEp.pauseOrders);
+router.post("/cancel-subscription", authMiddleware, orderEp.cancelSubscription);
 router.post("/check-coupon", authMiddleware, orderEp.checkCouponAvalability);
 router.post("/create-order", authMiddleware, orderEp.createOrder);
 

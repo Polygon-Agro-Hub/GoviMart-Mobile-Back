@@ -256,6 +256,8 @@ const parseSelectedDays = (raw) => {
 
 const PAUSE_MAX_DATES = 4; // max delivery dates that can be paused
 const PAUSE_MIN_LEAD_DAYS = 3; // a date must be MORE than today + 3 days away
+const SUBSCRIPTION_CANCEL_FEE = 2000;
+const SUBSCRIPTION_CANCELLED_STATUS = "Cancelled";
 const COLOMBO_TZ = "Asia/Colombo";
 
 // "2026-12-16" stays as is; ISO timestamps / Dates are converted to the Colombo calendar day
@@ -314,6 +316,40 @@ const computePausableDates = ({
     const cutoff = addDaysToDateStr(today, leadDays);
     const paused = new Set(pausedDates);
     return allDates.filter((d) => d > cutoff && !paused.has(d));
+};
+
+// Retrieve orderpauseddates rows ordered chronologically
+const fetchPausedDateRows = async (queryable, orderId) => {
+    const [rows] = await queryable.query(
+        `SELECT id, orderId, DATE_FORMAT(pauseDate, '%Y-%m-%d') AS pauseDate
+         FROM orderpauseddates
+         WHERE orderId = ?
+         ORDER BY pauseDate ASC, id ASC`,
+        [orderId],
+    );
+    return rows || [];
+};
+
+// Find the next unpaused scheduled delivery date following any paused period (or today + leadDays when unpaused)
+const computeNextOrderAfterPause = ({
+    allDates = [],
+    pausedDates = [],
+    today,
+    leadDays = PAUSE_MIN_LEAD_DAYS,
+}) => {
+    if (!Array.isArray(allDates) || allDates.length === 0) return null;
+    const pausedSet = new Set(pausedDates);
+    const sortedPaused = Array.from(pausedSet).sort();
+    const maxPausedDate = sortedPaused.length ? sortedPaused[sortedPaused.length - 1] : null;
+    if (maxPausedDate) {
+        return (
+            allDates.find(
+                (d) => d >= today && d > maxPausedDate && !pausedSet.has(d),
+            ) || null
+        );
+    }
+    const cutoff = addDaysToDateStr(today, leadDays);
+    return allDates.find((d) => d > cutoff && !pausedSet.has(d)) || null;
 };
 
 const httpError = (statusCode, message) =>
@@ -387,21 +423,18 @@ exports.getPausableDatesDao = async (orderId, userId) => {
     }
     const sub = rows[0];
 
-    const [pausedRows] = await promiseDb.query(
-        `SELECT DATE_FORMAT(pauseDate, '%Y-%m-%d') AS pauseDate
-         FROM orderpauseddates WHERE orderId = ?`,
-        [orderId],
-    );
+    const pausedRows = await fetchPausedDateRows(promiseDb, orderId);
 
     const status = sub.grpStatus || "Active";
     const canPause = String(status).toLowerCase() === "active";
 
     const allDates = parseScheduleDates(sub.allSheduleDates);
     const today = toColomboDateStr(new Date());
+    const pausedDateList = pausedRows.map((r) => r.pauseDate);
     const eligible = canPause
         ? computePausableDates({
             allDates,
-            pausedDates: (pausedRows || []).map((r) => r.pauseDate),
+            pausedDates: pausedDateList,
             today,
         })
         : [];
@@ -414,6 +447,57 @@ exports.getPausableDatesDao = async (orderId, userId) => {
         maxPause: PAUSE_MAX_DATES,
         dates: eligible.slice(0, PAUSE_MAX_DATES),
         nextOrderDate: eligible[PAUSE_MAX_DATES] || null, // the order after the pausable ones
+    };
+};
+
+/**
+ * Retrieve orderpauseddates records and next upcoming order / confirmation dates for a recurring order.
+ */
+exports.getPausedDatesDao = async (orderId, userId) => {
+    if (!orderId || !userId) throw httpError(400, "Invalid orderId or userId");
+
+    const promiseDb = db.collectionofficer.promise();
+
+    const [rows] = await promiseDb.query(
+        `SELECT o.id AS orderId, os.grpStatus AS grpStatus, os.allSheduleDates AS allSheduleDates, os.lastSheduleDate AS lastSheduleDate
+         FROM orders o
+         LEFT JOIN ordersubcriptions os ON os.orderId = o.id
+         WHERE o.id = ? AND o.userId = ?
+         LIMIT 1`,
+        [orderId, userId],
+    );
+    if (!rows || rows.length === 0) {
+        throw httpError(404, "Order not found or unauthorized");
+    }
+    const sub = rows[0];
+
+    const pausedRows = await fetchPausedDateRows(promiseDb, orderId);
+    const pausedDates = pausedRows.map((r) => r.pauseDate).filter(Boolean);
+    const allDates = parseScheduleDates(sub.allSheduleDates);
+    const today = toColomboDateStr(new Date());
+    const nextOrderDate = computeNextOrderAfterPause({
+        allDates,
+        pausedDates,
+        today,
+    });
+    const confirmDate = nextOrderDate
+        ? addDaysToDateStr(nextOrderDate, -PAUSE_MIN_LEAD_DAYS)
+        : null;
+
+    return {
+        orderId: String(sub.orderId),
+        groupStatus: sub.grpStatus || "Active",
+        validUntil: allDates.length
+            ? allDates[allDates.length - 1]
+            : toColomboDateStr(sub.lastSheduleDate),
+        pausedDates,
+        records: pausedRows.map((r) => ({
+            id: r.id,
+            orderId: String(r.orderId ?? sub.orderId),
+            pauseDate: r.pauseDate,
+        })),
+        nextOrderDate,
+        confirmDate,
     };
 };
 
@@ -460,15 +544,11 @@ exports.pauseOrdersDao = async (orderId, userId, pauseDates) => {
             throw httpError(409, `This subscription is already ${status}`);
         }
 
-        const [pausedRows] = await connection.query(
-            `SELECT DATE_FORMAT(pauseDate, '%Y-%m-%d') AS pauseDate
-             FROM orderpauseddates WHERE orderId = ?`,
-            [id],
-        );
+        const pausedRows = await fetchPausedDateRows(connection, id);
 
         const allowed = computePausableDates({
             allDates: parseScheduleDates(sub.allSheduleDates),
-            pausedDates: (pausedRows || []).map((r) => r.pauseDate),
+            pausedDates: pausedRows.map((r) => r.pauseDate),
             today: toColomboDateStr(new Date()),
         }).slice(0, PAUSE_MAX_DATES);
 
@@ -493,6 +573,75 @@ exports.pauseOrdersDao = async (orderId, userId, pauseDates) => {
 
         await connection.commit();
         return { orderId: String(id), status: "Paused", pausedDates: uniqueRequested };
+    } catch (err) {
+        try {
+            await connection.rollback();
+        } catch (_) {
+            /* ignore rollback errors */
+        }
+        throw err;
+    } finally {
+        connection.release();
+    }
+};
+
+/**
+ * Cancel a subscription by updating ordersubcriptions.grpStatus = 'Cancelled' and cancelFee = 2000
+ * within a single transaction.
+ */
+exports.cancelSubscriptionDao = async (orderId, userId, cancelFee = SUBSCRIPTION_CANCEL_FEE) => {
+    const id = Number(orderId);
+    if (!Number.isInteger(id) || id <= 0 || !userId) {
+        throw httpError(400, "Invalid orderId or userId");
+    }
+
+    const parsedFee = Number(cancelFee);
+    if (!Number.isFinite(parsedFee) || parsedFee < 0) {
+        throw httpError(400, "Invalid cancel fee");
+    }
+
+    const connection = await db.collectionofficer.promise().getConnection();
+    try {
+        await connection.beginTransaction();
+
+        const [rows] = await connection.query(
+            `SELECT o.id AS orderId, os.grpStatus AS grpStatus
+             FROM orders o
+             JOIN ordersubcriptions os ON os.orderId = o.id
+             WHERE o.id = ? AND o.userId = ?
+             LIMIT 1
+             FOR UPDATE`,
+            [id, userId],
+        );
+        if (!rows || rows.length === 0) {
+            throw httpError(404, "Subscription order not found");
+        }
+
+        const currentStatus = String(rows[0].grpStatus || "Active").trim();
+        const currentLower = currentStatus.toLowerCase();
+        if (
+            currentLower === "cancelled" ||
+            currentLower === "canceled" ||
+            currentLower === "cancel" ||
+            currentLower === "finished"
+        ) {
+            throw httpError(409, `This subscription is already ${currentStatus}`);
+        }
+
+        await connection.query(
+            `UPDATE ordersubcriptions
+             SET grpStatus = ?, cancelFee = ?
+             WHERE orderId = ?`,
+            [SUBSCRIPTION_CANCELLED_STATUS, parsedFee, id],
+        );
+
+        await connection.commit();
+        return {
+            orderId: String(id),
+            status: SUBSCRIPTION_CANCELLED_STATUS,
+            grpStatus: SUBSCRIPTION_CANCELLED_STATUS,
+            cancelFee: parsedFee,
+        };
     } catch (err) {
         try {
             await connection.rollback();
@@ -3307,6 +3456,75 @@ const runInTransaction = async (work) => {
         await new Promise((resolve) => {
             connection.rollback(() => resolve());
         });
+        throw err;
+    } finally {
+        connection.release();
+    }
+};
+
+/**
+ * Cancel a subscription by updating ordersubcriptions.grpStatus = 'Cancelled' and cancelFee = 2000
+ * within a single transaction.
+ */
+exports.cancelSubscriptionDao = async (orderId, userId, cancelFee = SUBSCRIPTION_CANCEL_FEE) => {
+    const id = Number(orderId);
+    if (!Number.isInteger(id) || id <= 0 || !userId) {
+        throw httpError(400, "Invalid orderId or userId");
+    }
+
+    const parsedFee = Number(cancelFee);
+    if (!Number.isFinite(parsedFee) || parsedFee < 0) {
+        throw httpError(400, "Invalid cancel fee");
+    }
+
+    const connection = await db.collectionofficer.promise().getConnection();
+    try {
+        await connection.beginTransaction();
+
+        const [rows] = await connection.query(
+            `SELECT o.id AS orderId, os.grpStatus AS grpStatus
+             FROM orders o
+             JOIN ordersubcriptions os ON os.orderId = o.id
+             WHERE o.id = ? AND o.userId = ?
+             LIMIT 1
+             FOR UPDATE`,
+            [id, userId],
+        );
+        if (!rows || rows.length === 0) {
+            throw httpError(404, "Subscription order not found");
+        }
+
+        const currentStatus = String(rows[0].grpStatus || "Active").trim();
+        const currentLower = currentStatus.toLowerCase();
+        if (
+            currentLower === "cancelled" ||
+            currentLower === "canceled" ||
+            currentLower === "cancel" ||
+            currentLower === "finished"
+        ) {
+            throw httpError(409, `This subscription is already ${currentStatus}`);
+        }
+
+        await connection.query(
+            `UPDATE ordersubcriptions
+             SET grpStatus = ?, cancelFee = ?
+             WHERE orderId = ?`,
+            [SUBSCRIPTION_CANCELLED_STATUS, parsedFee, id],
+        );
+
+        await connection.commit();
+        return {
+            orderId: String(id),
+            status: SUBSCRIPTION_CANCELLED_STATUS,
+            grpStatus: SUBSCRIPTION_CANCELLED_STATUS,
+            cancelFee: parsedFee,
+        };
+    } catch (err) {
+        try {
+            await connection.rollback();
+        } catch (_) {
+            /* ignore rollback errors */
+        }
         throw err;
     } finally {
         connection.release();
