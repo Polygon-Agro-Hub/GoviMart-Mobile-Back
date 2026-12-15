@@ -82,6 +82,50 @@ exports.getRecurringOrderDetails = async (req, res) => {
     }
 };
 
+exports.getPausableDates = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const { orderId } = req.params;
+        if(!orderId)
+            console.error("❌ error in backend: not found orderId");
+
+        const pauseInfo = await RetailOrderDao.getPausableDatesDao(orderId, userId);
+
+        res.status(200).json({
+            status: true,
+            message: "Pausable dates fetched successfully.",
+            pauseInfo,
+        });
+    } catch (err) {
+        console.error("❌ Error fetching pausable dates:", req.params.orderId, err);
+        res.status(err.statusCode || 500).json({
+            status: false,
+            message: err.statusCode ? err.message : "Failed to fetch pausable dates.",
+        });
+    }
+};
+
+exports.pauseOrders = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const { orderId, pauseDates } = req.body;
+
+        const result = await RetailOrderDao.pauseOrdersDao(orderId, userId, pauseDates);
+
+        res.status(200).json({
+            status: true,
+            message: "Orders paused successfully.",
+            data: result,
+        });
+    } catch (err) {
+        console.error("❌ Error pausing orders:", req.body?.orderId, err);
+        res.status(err.statusCode || 500).json({
+            status: false,
+            message: err.statusCode ? err.message : "Failed to pause orders.",
+        });
+    }
+};
+
 exports.getRetailOrderById = async (req, res) => {
     try {
         const { orderId } = req.params;

@@ -95,6 +95,71 @@ const parseSelectedDays = (raw) => {
     );
 };
 
+const PAUSE_MAX_DATES = 4; // max delivery dates that can be paused
+const PAUSE_MIN_LEAD_DAYS = 3; // a date must be MORE than today + 3 days away
+const COLOMBO_TZ = "Asia/Colombo";
+
+// "2026-12-16" stays as is; ISO timestamps / Dates are converted to the Colombo calendar day
+const toColomboDateStr = (value) => {
+    if (!value) return null;
+    if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value.trim())) {
+        return value.trim();
+    }
+    const d = value instanceof Date ? value : new Date(value);
+    if (isNaN(d.getTime())) return null;
+    return d.toLocaleDateString("en-CA", { timeZone: COLOMBO_TZ }); // YYYY-MM-DD
+};
+
+const addDaysToDateStr = (dateStr, days) => {
+    const d = new Date(`${dateStr}T00:00:00Z`);
+    d.setUTCDate(d.getUTCDate() + days);
+    return d.toISOString().slice(0, 10);
+};
+
+// allSheduleDates may be a JSON string, an array, a comma list, or objects like { date }
+const parseScheduleDates = (raw) => {
+    if (!raw) return [];
+    let list = [];
+    if (Array.isArray(raw)) {
+        list = raw;
+    } else if (typeof raw === "string") {
+        try {
+            const parsed = JSON.parse(raw);
+            list = Array.isArray(parsed) ? parsed : [parsed];
+        } catch (_) {
+            list = raw.split(",").map((s) => s.trim()).filter(Boolean);
+        }
+    } else {
+        list = [raw];
+    }
+
+    const normalized = list
+        .map((v) =>
+            toColomboDateStr(
+                v && typeof v === "object" && !(v instanceof Date) ? v.date || v.dateStr : v,
+            ),
+        )
+        .filter(Boolean);
+
+    return Array.from(new Set(normalized)).sort();
+};
+
+// Dates strictly after (today + leadDays), not already paused, oldest first.
+// The list itself ends at the subscription's last delivery date.
+const computePausableDates = ({
+    allDates,
+    pausedDates = [],
+    today,
+    leadDays = PAUSE_MIN_LEAD_DAYS,
+}) => {
+    const cutoff = addDaysToDateStr(today, leadDays);
+    const paused = new Set(pausedDates);
+    return allDates.filter((d) => d > cutoff && !paused.has(d));
+};
+
+const httpError = (statusCode, message) =>
+    Object.assign(new Error(message), { statusCode });
+
 /**
  * Verify that the cart belongs to the authenticated user.
  */
@@ -140,6 +205,145 @@ exports.getRecentOrderByUserDao = (userId, maxAgeMinutes = 15) => {
             },
         );
     });
+};
+
+/**
+ * Upcoming dates the customer can pause (max 4) + the order that follows them.
+ */
+exports.getPausableDatesDao = async (orderId, userId) => {
+    if (!orderId || !userId) throw httpError(400, "Invalid orderId or userId");
+
+    const promiseDb = db.collectionofficer.promise();
+
+    const [rows] = await promiseDb.query(
+        `SELECT o.id AS orderId, os.grpStatus AS grpStatus, os.allSheduleDates AS allSheduleDates
+         FROM orders o
+         JOIN ordersubcriptions os ON os.orderId = o.id
+         WHERE o.id = ? AND o.userId = ?
+         LIMIT 1`,
+        [orderId, userId],
+    );
+    if (!rows || rows.length === 0) {
+        throw httpError(404, "Subscription order not found");
+    }
+    const sub = rows[0];
+
+    const [pausedRows] = await promiseDb.query(
+        `SELECT DATE_FORMAT(pauseDate, '%Y-%m-%d') AS pauseDate
+         FROM orderpauseddates WHERE orderId = ?`,
+        [orderId],
+    );
+
+    const status = sub.grpStatus || "Active";
+    const canPause = String(status).toLowerCase() === "active";
+
+    const allDates = parseScheduleDates(sub.allSheduleDates);
+    const today = toColomboDateStr(new Date());
+    const eligible = canPause
+        ? computePausableDates({
+            allDates,
+            pausedDates: (pausedRows || []).map((r) => r.pauseDate),
+            today,
+        })
+        : [];
+
+    return {
+        orderId: String(sub.orderId),
+        status,
+        canPause,
+        validUntil: allDates.length ? allDates[allDates.length - 1] : null,
+        maxPause: PAUSE_MAX_DATES,
+        dates: eligible.slice(0, PAUSE_MAX_DATES),
+        nextOrderDate: eligible[PAUSE_MAX_DATES] || null, // the order after the pausable ones
+    };
+};
+
+/**
+ * Insert one orderpauseddates row per date and set ordersubcriptions.grpStatus = 'Paused'
+ * (single transaction; the subscription row is locked while we validate).
+ */
+exports.pauseOrdersDao = async (orderId, userId, pauseDates) => {
+    const id = Number(orderId);
+    if (!Number.isInteger(id) || id <= 0 || !userId) {
+        throw httpError(400, "Invalid orderId or userId");
+    }
+    if (!Array.isArray(pauseDates) || pauseDates.length === 0) {
+        throw httpError(400, "Select at least one delivery date to pause");
+    }
+
+    const requested = pauseDates.map((d) => toColomboDateStr(d));
+    if (requested.some((d) => !d)) throw httpError(400, "Invalid pause date");
+    const uniqueRequested = Array.from(new Set(requested)).sort();
+    if (uniqueRequested.length > PAUSE_MAX_DATES) {
+        throw httpError(400, `You can pause a maximum of ${PAUSE_MAX_DATES} orders`);
+    }
+
+    const connection = await db.collectionofficer.promise().getConnection();
+    try {
+        await connection.beginTransaction();
+
+        const [rows] = await connection.query(
+            `SELECT o.id AS orderId, os.grpStatus AS grpStatus, os.allSheduleDates AS allSheduleDates
+             FROM orders o
+             JOIN ordersubcriptions os ON os.orderId = o.id
+             WHERE o.id = ? AND o.userId = ?
+             LIMIT 1
+             FOR UPDATE`,
+            [id, userId],
+        );
+        if (!rows || rows.length === 0) {
+            throw httpError(404, "Subscription order not found");
+        }
+        const sub = rows[0];
+
+        const status = sub.grpStatus || "Active";
+        if (String(status).toLowerCase() !== "active") {
+            throw httpError(409, `This subscription is already ${status}`);
+        }
+
+        const [pausedRows] = await connection.query(
+            `SELECT DATE_FORMAT(pauseDate, '%Y-%m-%d') AS pauseDate
+             FROM orderpauseddates WHERE orderId = ?`,
+            [id],
+        );
+
+        const allowed = computePausableDates({
+            allDates: parseScheduleDates(sub.allSheduleDates),
+            pausedDates: (pausedRows || []).map((r) => r.pauseDate),
+            today: toColomboDateStr(new Date()),
+        }).slice(0, PAUSE_MAX_DATES);
+
+        const invalid = uniqueRequested.filter((d) => !allowed.includes(d));
+        if (invalid.length > 0) {
+            throw httpError(
+                400,
+                `These dates can no longer be paused: ${invalid.join(", ")}`,
+            );
+        }
+
+        // one row per pause date, same orderId
+        await connection.query(
+            `INSERT INTO orderpauseddates (orderId, pauseDate) VALUES ?`,
+            [uniqueRequested.map((d) => [id, d])],
+        );
+
+        await connection.query(
+            `UPDATE ordersubcriptions SET grpStatus = 'Paused' WHERE orderId = ?`,
+            [id],
+        );
+
+        await connection.commit();
+        return { orderId: String(id), status: "Paused", pausedDates: uniqueRequested };
+    } catch (err) {
+        try {
+            await connection.rollback();
+        } catch (_) {
+            /* ignore rollback errors */
+        }
+        throw err;
+    } finally {
+        connection.release();
+    }
 };
 
 /**
