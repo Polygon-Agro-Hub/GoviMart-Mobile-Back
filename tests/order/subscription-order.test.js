@@ -140,6 +140,7 @@ describe("Direct Subscription Order Isolation & ordersubcriptions Persistence", 
         deliveryCharge: 0,
         fullTotal: 61880,
         isPackage: 1,
+        isFinalizeImdt: 1,
       }),
     );
 
@@ -229,6 +230,8 @@ describe("Direct Subscription Order Isolation & ordersubcriptions Persistence", 
       expect.objectContaining({
         validityPeriod: 12,
         fullTotal: 19080,
+        isPackage: 1,
+        isFinalizeImdt: 1,
       }),
     );
     expect(RetailOrderDao.createProcessOrderWithTransactionDao).toHaveBeenCalledWith(

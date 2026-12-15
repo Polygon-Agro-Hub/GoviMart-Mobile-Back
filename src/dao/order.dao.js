@@ -2027,6 +2027,10 @@ exports.getInvoiceByOrderIdDao = (
         const invoiceQuery = `
             SELECT 
                 o.id AS actualOrderId,
+                o.ordType AS ordType,
+                o.validityPeriod AS validityPeriod,
+                o.sheduleType AS scheduleType,
+                o.isPackage AS isPackage,
                 o.centerId,
                 o.delivaryMethod AS deliveryMethod,
                 COALESCE(po.discount, 0) AS orderDiscount,
@@ -2103,6 +2107,10 @@ exports.getInvoiceByOrderIdDao = (
                     mp.productPrice,
                     mp.packingFee,
                     mp.serviceFee,
+                    mp.packageFee AS packageFee,
+                    mp.quarterlyPrice AS quarterlyPrice,
+                    mp.halfYearPrice AS halfYearPrice,
+                    mp.annualPrice AS annualPrice,
                     mp.packageFee AS unitPrice ,
                     (mp.productPrice + mp.packingFee + mp.serviceFee) AS Price,
                     op.qty AS quantity,
@@ -2177,6 +2185,12 @@ exports.getInvoiceByOrderIdDao = (
                     .then(async ([familyPackItems, additionalItems, billingInfo]) => {
                         const isPickup =
                             (invoice.deliveryMethod || "").toUpperCase() === "PICKUP";
+                        const isSubscription =
+                            resolveSubscriptionType(
+                                invoice.scheduleType,
+                                invoice.validityPeriod,
+                                invoice.ordType,
+                            ) === "Package";
                         const isFreeDeliveryCoupon =
                             invoice.isCoupon &&
                             (invoice.couponType === "Free Delivery" ||
@@ -2185,13 +2199,15 @@ exports.getInvoiceByOrderIdDao = (
                             (Array.isArray(familyPackItems) && familyPackItems.length > 0) ||
                             (Array.isArray(additionalItems) && additionalItems.length > 0);
 
-                        const deliveryFee = await getDeliveryChargeDao(
-                            isPickup,
-                            hasDeliveryItems,
-                            billingInfo.city,
-                            isFreeDeliveryCoupon,
-                            invoice.deliveryCharge,
-                        );
+                        const deliveryFee = isSubscription
+                            ? "0.00"
+                            : await getDeliveryChargeDao(
+                                isPickup,
+                                hasDeliveryItems,
+                                billingInfo.city,
+                                isFreeDeliveryCoupon,
+                                invoice.deliveryCharge,
+                            );
 
                         const pickupInfo = await getPickupInfoDao(
                             isPickup,
@@ -2202,7 +2218,15 @@ exports.getInvoiceByOrderIdDao = (
                         if (Array.isArray(familyPackItems)) {
                             familyPackItems.forEach((item) => {
                                 const qty = parseInt(item.quantity) || 1;
-                                const unitPrice = parseFloat(item.unitPrice) || 0;
+                                const resolvedUnitPrice = resolveSubscriptionPackagePrice(item, {
+                                    validityPeriod: invoice.validityPeriod,
+                                    ordType: invoice.ordType,
+                                    scheduleType: invoice.scheduleType,
+                                });
+                                const unitPrice =
+                                    resolvedUnitPrice != null
+                                        ? resolvedUnitPrice
+                                        : parseFloat(item.unitPrice) || 0;
                                 for (let i = 0; i < qty; i++) {
                                     processedFamilyPackItems.push({
                                         id: `${item.id}_${i + 1}`,
@@ -2278,6 +2302,8 @@ exports.getInvoiceByOrderIdDao = (
                             qrCode: invoice.qrCode || null,
                             amountDue: `Rs. ${parseFloat(invoice.fullTotal || 0).toFixed(2)}`,
                             isFreeDeliveryCoupon: !!isFreeDeliveryCoupon,
+                            isSubscription: isSubscription,
+                            ordType: invoice.ordType || "Regular",
                             familyPackItems: processedFamilyPackItems.map((item) => ({
                                 id: item.id,
                                 name: item.name,

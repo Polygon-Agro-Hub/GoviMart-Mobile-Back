@@ -360,4 +360,91 @@ describe("Order History, View Orders & Order Packages Subscription Pricing", () 
         expect(oneTimePackages[0].priceNum).toBe(1690);
         expect(oneTimePackages[0].productPrice).toBe("Rs. 1690.00");
     });
+
+    test("getInvoiceByOrderIdDao omits deliverycharge query and returns Rs. 0.00 deliveryFee and annualPrice unitPrice for Subscription orders", async () => {
+        db.collectionofficer.query.mockImplementation((sql, params, cb) => {
+            if (sql.includes("FROM deliverycharge")) {
+                throw new Error("Should not query deliverycharge for subscription invoice");
+            }
+            if (sql.includes("FROM processorders po")) {
+                return cb(null, [
+                    {
+                        actualOrderId: 80,
+                        ordType: "Subscription",
+                        validityPeriod: 52,
+                        scheduleType: "Once a Week",
+                        isPackage: 1,
+                        centerId: null,
+                        deliveryMethod: "Delivery",
+                        orderDiscount: 0,
+                        invoiceDate: "2026-12-15",
+                        scheduledDate: "2026-12-23",
+                        buildingType: "House",
+                        fullTotal: 1190,
+                        isCoupon: 0,
+                        couponValue: 0,
+                        couponType: null,
+                        deliveryCharge: 0,
+                        processOrderId: 801,
+                        invoiceNumber: "INV-801",
+                        paymentMethod: "Card",
+                        processOrderAmount: 1190,
+                        isPaid: 1,
+                        creditPaid: 0,
+                        moneyPaid: 1190,
+                        qrCode: null,
+                    },
+                ]);
+            }
+            if (sql.includes("FROM orderpackage op")) {
+                return cb(null, [
+                    {
+                        id: 950,
+                        packageId: 12,
+                        name: "Veggie Pack",
+                        productPrice: 1000,
+                        packingFee: 500,
+                        serviceFee: 190,
+                        packageFee: 1690,
+                        quarterlyPrice: 1590,
+                        halfYearPrice: 1490,
+                        annualPrice: 1190,
+                        unitPrice: 1690,
+                        Price: 1690,
+                        quantity: 1,
+                        amount: 1690,
+                    },
+                ]);
+            }
+            if (sql.includes("FROM orderadditionalitems oai")) {
+                return cb(null, []);
+            }
+            if (sql.includes("FROM orders o")) {
+                return cb(null, [
+                    {
+                        title: "Mr",
+                        fullName: "Pasan",
+                        phoneCode1: "+94",
+                        phone1: "771234567",
+                        buildingType: "House",
+                        email: "pasan@example.com",
+                        houseNo: "10",
+                        street: "Main St",
+                        city: "Colombo",
+                    },
+                ]);
+            }
+            if (sql.includes("FROM packagedetails pd")) {
+                return cb(null, []);
+            }
+            return cb(null, []);
+        });
+
+        const res = await RetailOrderDao.getInvoiceByOrderIdDao(801, 7);
+        expect(res.status).toBe(true);
+        expect(res.invoice.isSubscription).toBe(true);
+        expect(res.invoice.deliveryFee).toBe("Rs. 0.00");
+        expect(res.invoice.familyPackItems[0].unitPrice).toBe("Rs. 1190.00");
+        expect(res.invoice.familyPackTotal).toBe("Rs. 1190.00");
+    });
 });
