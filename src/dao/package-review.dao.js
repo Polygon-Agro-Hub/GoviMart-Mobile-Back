@@ -2,6 +2,11 @@ const db = require("../startup/database");
 const { getRemainingPackingTarget } = require("./packing-target.dao");
 const { markNotificationDispatched } = require("../services/notification-cache");
 const { recordDispatchedNotificationDao } = require("./notification.dao");
+const {
+    ensureProcessOrderQrCodeWithTransaction,
+    progressRecurringSubscriptionOnConfirmWithTransaction,
+    isSubscriptionOrdType,
+} = require("./order.dao");
 
 // ============================================================================
 // NOTES
@@ -1664,12 +1669,14 @@ exports.cancelOrderDao = async ({ orderId, processOrderId, userId }) => {
     try {
         await begin(connection);
 
-        // 1. Lock the row and read the CURRENT values
+        // 1. Lock the row and read the CURRENT values + order type
         const lockedRows = await run(
             connection,
-            `SELECT amount, creditPaid, moneyPaid, paymentMethod, isPaid, status
-             FROM processorders
-             WHERE id = ?
+            `SELECT po.amount, po.creditPaid, po.moneyPaid, po.paymentMethod, po.isPaid, po.status,
+                    po.fullTotal, o.ordType
+             FROM processorders po
+             INNER JOIN orders o ON po.orderId = o.id
+             WHERE po.id = ?
              FOR UPDATE`,
             [pOrderId],
         );
@@ -1688,18 +1695,49 @@ exports.cancelOrderDao = async ({ orderId, processOrderId, userId }) => {
             throw new Error("Completed order cannot be cancelled");
         }
 
+        const isSubscriptionOrder = isSubscriptionOrdType(order.ordType);
+        let subAllocatedPackPrice = 0;
+        if (isSubscriptionOrder) {
+            // Read-only lock to confirm subscription upfront allocation without mutating usedallocated/remainOrdCount
+            const subRows = await run(
+                connection,
+                `SELECT packPrice, allocatedAmount, usedallocated
+                 FROM ordersubcriptions
+                 WHERE orderId = ?
+                 LIMIT 1
+                 FOR UPDATE`,
+                [actualOrderId],
+            );
+            const subRow = subRows && subRows[0];
+            if (
+                subRow &&
+                (subRow.allocatedAmount != null || subRow.usedallocated != null)
+            ) {
+                subAllocatedPackPrice = Math.max(
+                    0,
+                    parseFloat(subRow.packPrice) || 0,
+                );
+            }
+        }
+
         // 2. FIX: refund = creditPaid + moneyPaid (taken from the locked row,
         // before the columns are reset below).
         // moneyPaid counts only when the order is really paid (isPaid = 1), so an
         // unpaid card / cash order never refunds money the customer did not pay.
+        // For Subscription orders, never refund the package subscription amount that
+        // is already accounted for in ordersubcriptions allocation; only refund any
+        // separately paid additional items above packPrice.
         const rawCreditPaid = parseFloat(order.creditPaid) || 0;
         const rawMoneyPaid = parseFloat(order.moneyPaid) || 0;
         const isOrderPaid =
             Number(order.isPaid) === 1 || order.isPaid === true;
 
-        const refundCreditAmount = round2(
+        const totalPaidOnProcessOrder = round2(
             rawCreditPaid + (isOrderPaid ? rawMoneyPaid : 0),
         );
+        const refundCreditAmount = isSubscriptionOrder
+            ? round2(Math.max(0, totalPaidOnProcessOrder - subAllocatedPackPrice))
+            : totalPaidOnProcessOrder;
 
         // 3. Mark as Cancelled AND reset the payment columns
         const cancelResult = await run(
@@ -1898,6 +1936,8 @@ exports.confirmOrderWithLivePricesDao = ({
                         `SELECT
                             po.id AS processOrderId,
                             po.invNo,
+                            po.qrCode,
+                            po.sheduleDate,
                             po.orderId AS actualOrderId,
                             po.paymentMethod,
                             po.isPaid,
@@ -1913,6 +1953,9 @@ exports.confirmOrderWithLivePricesDao = ({
                             po.fullTotal AS oldOrderFullTotal,
                             o.delivaryMethod,
                             o.orderApp,
+                            o.ordType,
+                            o.sheduleType,
+                            o.validityPeriod,
                             o.isPackage,
                             o.userId
                          FROM processorders po
@@ -2036,32 +2079,55 @@ exports.confirmOrderWithLivePricesDao = ({
                         [realProcessOrderId],
                     );
 
-                    // 4. Packages: payable total + package discount (current prices)
-                    const pkgRows = await q(
-                        `SELECT
-                            COALESCE(SUM(COALESCE(mp.packageFee, 0) * op.qty), 0) AS packageTotal,
-                            COALESCE(SUM(GREATEST(COALESCE(dfp.price, mp.productPrice) - mp.productPrice, 0) * op.qty), 0) AS packageDiscount
-                         FROM orderpackage op
-                         JOIN marketplacepackages mp ON op.packageId = mp.id
-                         LEFT JOIN (
-                             SELECT d.packageId, MAX(d.price) AS price
-                             FROM definepackage d
-                             INNER JOIN (
-                                 SELECT packageId, MAX(createdAt) AS max_createdAt
-                                 FROM definepackage
-                                 GROUP BY packageId
-                             ) l ON d.packageId = l.packageId AND d.createdAt = l.max_createdAt
-                             GROUP BY d.packageId
-                         ) dfp ON dfp.packageId = op.packageId
-                         WHERE op.orderId = ?`,
-                        [realProcessOrderId],
-                    );
-                    const packagesTotal = round2(
-                        parseFloat(pkgRows[0]?.packageTotal) || 0,
-                    );
-                    const packageDiscount = INCLUDE_PACKAGE_DISCOUNT
-                        ? round2(parseFloat(pkgRows[0]?.packageDiscount) || 0)
-                        : 0;
+                    const isSubOrder = isSubscriptionOrdType(matchedOrder.ordType);
+
+                    // 4. Packages: payable total + package discount (current prices; subscription uses packPrice)
+                    let packagesTotal = 0;
+                    let packageDiscount = 0;
+                    let usedSubscriptionPackPrice = false;
+                    if (isSubOrder) {
+                        const subPkgRows = await q(
+                            `SELECT packPrice FROM ordersubcriptions WHERE orderId = ? LIMIT 1 FOR UPDATE`,
+                            [matchedOrder.actualOrderId],
+                        );
+                        const opQtyRows = await q(
+                            `SELECT COALESCE(SUM(op.qty), 1) AS totalQty FROM orderpackage op WHERE op.orderId = ?`,
+                            [realProcessOrderId],
+                        );
+                        if (subPkgRows[0]?.packPrice != null) {
+                            const subPackPrice = parseFloat(subPkgRows[0].packPrice) || 0;
+                            const pkgQty = Math.max(1, parseFloat(opQtyRows[0]?.totalQty) || 1);
+                            packagesTotal = round2(subPackPrice * pkgQty);
+                            usedSubscriptionPackPrice = true;
+                        }
+                    }
+                    if (!usedSubscriptionPackPrice) {
+                        const pkgRows = await q(
+                            `SELECT
+                                COALESCE(SUM(COALESCE(mp.packageFee, 0) * op.qty), 0) AS packageTotal,
+                                COALESCE(SUM(GREATEST(COALESCE(dfp.price, mp.productPrice) - mp.productPrice, 0) * op.qty), 0) AS packageDiscount
+                             FROM orderpackage op
+                             JOIN marketplacepackages mp ON op.packageId = mp.id
+                             LEFT JOIN (
+                                 SELECT d.packageId, MAX(d.price) AS price
+                                 FROM definepackage d
+                                 INNER JOIN (
+                                     SELECT packageId, MAX(createdAt) AS max_createdAt
+                                     FROM definepackage
+                                     GROUP BY packageId
+                                 ) l ON d.packageId = l.packageId AND d.createdAt = l.max_createdAt
+                                 GROUP BY d.packageId
+                             ) dfp ON dfp.packageId = op.packageId
+                             WHERE op.orderId = ?`,
+                            [realProcessOrderId],
+                        );
+                        packagesTotal = round2(
+                            parseFloat(pkgRows[0]?.packageTotal) || 0,
+                        );
+                        packageDiscount = INCLUDE_PACKAGE_DISCOUNT
+                            ? round2(parseFloat(pkgRows[0]?.packageDiscount) || 0)
+                            : 0;
+                    }
 
                     // 5. Delivery / Service fee + coupon (same rules as the app screen)
                     const isPickup =
@@ -2095,7 +2161,7 @@ exports.confirmOrderWithLivePricesDao = ({
                             : parseFloat(matchedOrder.deliveryCharge) || 0;
 
                     const deliveryCharge =
-                        isPickup || isFreeDeliveryCoupon ? 0 : rawDelivery;
+                        isSubOrder || isPickup || isFreeDeliveryCoupon ? 0 : rawDelivery;
 
                     const serviceFee = isDashServiceFee ? DASH_SERVICE_FEE : 0;
 
@@ -2193,13 +2259,13 @@ exports.confirmOrderWithLivePricesDao = ({
                         );
                     }
 
-                    // 7b. Reduce subscription usedallocated by 1 package price on confirmation (0 -> 1)
-                    await q(
-                        `UPDATE ordersubcriptions
-                         SET usedallocated = GREATEST(0, COALESCE(usedallocated, allocatedAmount, 0) - COALESCE(packPrice, ?))
-                         WHERE orderId = ?
-                           AND usedallocated IS NOT NULL`,
-                        [finalFullTotal, matchedOrder.actualOrderId],
+                    // 7b. Generate & store QR code for this confirmed order (0 -> 1) before committing
+                    await ensureProcessOrderQrCodeWithTransaction(connection, matchedOrder);
+
+                    // 7c. Progress recurring / subscription schedule once (creates next processorders row with skipQrCode: true & decrements ordersubcriptions)
+                    await progressRecurringSubscriptionOnConfirmWithTransaction(
+                        connection,
+                        matchedOrder,
                     );
 
                     // 8. Credit balance (marketplaceusers.creditBalance)
@@ -2302,12 +2368,14 @@ exports.cancelOrderBeforeConfirmDao = async ({
     try {
         await begin(connection);
 
-        // 1. Lock the row and read the CURRENT values
+        // 1. Lock the row and read the CURRENT values + order type
         const lockedRows = await run(
             connection,
-            `SELECT amount, creditPaid, moneyPaid, paymentMethod, isPaid, status, isConfirmed
-             FROM processorders
-             WHERE id = ?
+            `SELECT po.amount, po.creditPaid, po.moneyPaid, po.paymentMethod, po.isPaid,
+                    po.status, po.isConfirmed, po.fullTotal, o.ordType
+             FROM processorders po
+             INNER JOIN orders o ON po.orderId = o.id
+             WHERE po.id = ?
              FOR UPDATE`,
             [pOrderId],
         );
@@ -2331,11 +2399,38 @@ exports.cancelOrderBeforeConfirmDao = async ({
             );
         }
 
-        // 2. Refundable credit = the value of the creditPaid column. Nothing else is checked
-        //    (no isPaid, no payment method).
+        const isSubscriptionOrder = isSubscriptionOrdType(order.ordType);
+        let subAllocatedPackPrice = 0;
+        if (isSubscriptionOrder) {
+            const subRows = await run(
+                connection,
+                `SELECT packPrice, allocatedAmount, usedallocated
+                 FROM ordersubcriptions
+                 WHERE orderId = ?
+                 LIMIT 1
+                 FOR UPDATE`,
+                [actualOrderId],
+            );
+            const subRow = subRows && subRows[0];
+            if (
+                subRow &&
+                (subRow.allocatedAmount != null || subRow.usedallocated != null)
+            ) {
+                subAllocatedPackPrice = Math.max(
+                    0,
+                    parseFloat(subRow.packPrice) || 0,
+                );
+            }
+        }
+
+        // 2. Refundable credit: for Subscription orders, do not refund the package
+        // subscription credit already accounted for in ordersubcriptions allocation;
+        // only refund any excess separately charged credit above packPrice.
         const rawAmount = parseFloat(order.amount) || 0;
         const rawCreditPaid = parseFloat(order.creditPaid) || 0;
-        const refundCreditAmount = rawCreditPaid;
+        const refundCreditAmount = isSubscriptionOrder
+            ? round2(Math.max(0, rawCreditPaid - subAllocatedPackPrice))
+            : rawCreditPaid;
 
 
 
