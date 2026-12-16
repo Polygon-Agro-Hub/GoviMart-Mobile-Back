@@ -61,34 +61,38 @@ exports.getUserNotificationsDao = (userId, limit = 50, offset = 0, buyerType = "
     const roleFilter = buildRoleFilter(buyerType);
 
     const sql = `
-      SELECT 
-        n.id,
-        n.orderId AS processOrderId,
-        n.Title AS title,
-        n.message,
-        n.isRead,
-        n.createdAt,
-        po.invNo,
-        po.orderId,
-        po.amount,
-        po.sheduleDate,
-        po.status AS orderStatus,
-        po.isFinalized,
-        po.isConfirmed,
-        o.delivaryMethod,
-        rr.rsnEnglish AS returnReason,
-        dro.note AS returnNote
-      FROM ordernotfication n
-      JOIN processorders po ON n.orderId = po.id
-      JOIN orders o ON po.orderId = o.id
-      LEFT JOIN driverorders do_item ON do_item.orderId = po.id
-      LEFT JOIN driverreturnorders dro ON dro.drvOrderId = do_item.id
-      LEFT JOIN returnreason rr ON rr.id = dro.returnReasonId
-      WHERE o.userId = ?
-        ${roleFilter}
-      ORDER BY n.createdAt DESC, n.id DESC
-      LIMIT ? OFFSET ?
-    `;
+  SELECT 
+    n.id,
+    n.orderId AS processOrderId,
+    n.Title AS title,
+    n.message,
+    n.isRead,
+    n.createdAt,
+    po.invNo,
+    po.orderId AS orderId,
+    po.orderId AS mainOrderId,
+    po.amount,
+    DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') AS sheduleDate,
+    po.status AS orderStatus,
+    po.isFinalized,
+    po.isConfirmed,
+    o.delivaryMethod,
+    EXISTS (
+      SELECT 1 FROM ordersubcriptions os WHERE os.orderId = o.id
+    ) AS isRecurring,
+    rr.rsnEnglish AS returnReason,
+    dro.note AS returnNote
+  FROM ordernotfication n
+  JOIN processorders po ON n.orderId = po.id
+  JOIN orders o ON po.orderId = o.id
+  LEFT JOIN driverorders do_item ON do_item.orderId = po.id
+  LEFT JOIN driverreturnorders dro ON dro.drvOrderId = do_item.id
+  LEFT JOIN returnreason rr ON rr.id = dro.returnReasonId
+  WHERE o.userId = ?
+    ${roleFilter}
+  ORDER BY n.createdAt DESC, n.id DESC
+  LIMIT ? OFFSET ?
+`;
 
     db.collectionofficer.query(sql, [userId, Number(limit), Number(offset)], (err, results) => {
       if (err) {
@@ -210,7 +214,7 @@ exports.createNotificationDao = (arg1, arg2, arg3) => {
 
       const newId = result.insertId;
       notificationCache.markNotificationDispatched(newId);
-      exports.recordDispatchedNotificationDao(newId).catch(() => {});
+      exports.recordDispatchedNotificationDao(newId).catch(() => { });
 
       // Query complete notification with order details to emit via socket
       const fetchSql = `
@@ -565,9 +569,9 @@ exports.recordDispatchedNotificationDao = async (notificationId) => {
     db.collectionofficer.query(
       "INSERT IGNORE INTO ordernotification_dispatch_log (notificationId) VALUES (?)",
       [id],
-      () => {}
+      () => { }
     );
-  } catch (_) {}
+  } catch (_) { }
 };
 
 /**
