@@ -1941,7 +1941,9 @@ exports.confirmOrderWithLivePricesDao = async ({
                         po.invNo, po.qrCode, po.sheduleDate,
                         po.paymentMethod, po.isPaid, po.isConfirmed, po.status,
                         po.creditPaid, po.moneyPaid, po.amount,
-                        po.deliveryCharge, po.isCoupon, po.couponType, po.couponValue,
+                        po.total AS oldTotal, po.fullTotal AS oldFullTotal, po.discount AS oldDiscount,
+                        po.deliveryCharge, po.curDlvrCharge,
+                        po.isCoupon, po.couponType, po.couponValue,
                         o.ordType, o.isPackage, o.isFinalizeImdt, o.userId
                  FROM processorders po
                  INNER JOIN orders o ON o.id = po.orderId
@@ -2055,7 +2057,9 @@ exports.confirmOrderWithLivePricesDao = async ({
                         po.invNo, po.qrCode, po.sheduleDate,
                         po.paymentMethod, po.isPaid, po.isConfirmed, po.status,
                         po.creditPaid, po.moneyPaid, po.amount,
-                        po.deliveryCharge, po.isCoupon, po.couponType, po.couponValue,
+                        po.total AS oldTotal, po.fullTotal AS oldFullTotal, po.discount AS oldDiscount,
+                        po.deliveryCharge, po.curDlvrCharge,
+                        po.isCoupon, po.couponType, po.couponValue,
                         o.ordType, o.isPackage, o.isFinalizeImdt, o.userId
                  FROM processorders po
                  INNER JOIN orders o ON o.id = po.orderId
@@ -2074,8 +2078,16 @@ exports.confirmOrderWithLivePricesDao = async ({
         const po = poRows[0];
         const poId = po.processOrderId;
 
-        // Already confirmed -> no duplicates on retry / double tap
-        if (Number(po.isConfirmed) === 1) {
+        if (String(po.status || "").trim().toLowerCase() === "cancelled") {
+            throw new Error("Cancelled orders cannot be confirmed");
+        }
+
+        const wasConfirmed = Number(po.isConfirmed) === 1;
+        const isSubscriptionOrder = orderDao.isSubscriptionOrdType(po.ordType);
+        const reqIsPaid = isPaid !== null && isPaid !== undefined ? Number(isPaid) === 1 : false;
+
+        // Subscription orders already confirmed never re-run
+        if (wasConfirmed && (isSubscriptionOrder || !reqIsPaid)) {
             await new Promise((resolve) => connection.rollback(() => resolve()));
             connection.release();
             return {
@@ -2087,12 +2099,6 @@ exports.confirmOrderWithLivePricesDao = async ({
                 nextOrder: null,
             };
         }
-
-        if (String(po.status || "").trim().toLowerCase() === "cancelled") {
-            throw new Error("Cancelled orders cannot be confirmed");
-        }
-
-        const isSubscriptionOrder = orderDao.isSubscriptionOrdType(po.ordType);
 
         // 2. Re-price additional items with live marketplace prices
         const items = await q(
@@ -2150,9 +2156,13 @@ exports.confirmOrderWithLivePricesDao = async ({
             Number(po.isCoupon) === 1 &&
             couponTypeLower.includes("free") &&
             couponTypeLower.includes("deliv");
+        const rawDeliveryCharge =
+            po.curDlvrCharge != null && po.curDlvrCharge !== ""
+                ? po.curDlvrCharge
+                : po.deliveryCharge;
         const deliveryCharge = isFreeDeliveryCoupon
             ? 0
-            : round2(parseFloat(po.deliveryCharge) || 0);
+            : round2(parseFloat(rawDeliveryCharge) || 0);
         const couponValue =
             Number(po.isCoupon) === 1 && !isFreeDeliveryCoupon
                 ? round2(parseFloat(po.couponValue) || 0)
@@ -2185,24 +2195,129 @@ exports.confirmOrderWithLivePricesDao = async ({
             newOrderTotal = round2(newFullTotal + newDiscount);
         }
 
-        // 5. Payment fields
-        const creditPaid = round2(parseFloat(po.creditPaid) || 0);
+        const oldFullTotal = round2(
+            parseFloat(po.oldFullTotal ?? po.fullTotal ?? po.amount) || 0,
+        );
+        const oldCreditPaid = round2(parseFloat(po.creditPaid) || 0);
+        const oldMoneyPaid = round2(parseFloat(po.moneyPaid) || 0);
+        const oldAmount = round2(parseFloat(po.amount) || 0);
+        const wasOrderPaid = Number(po.isPaid) === 1;
+
+        // If gateway webhook (markOrderPaidDao) already marked isConfirmed = 1 before
+        // confirmOrderWithLivePrices arrived with isPaid = 1: skip if already synced,
+        // otherwise sync the updated total/fullTotal/discount/amount/creditPaid/moneyPaid once.
+        if (wasConfirmed) {
+            const alreadySynced =
+                Math.abs(oldFullTotal - newFullTotal) < 0.01 &&
+                Math.abs(oldAmount - newFullTotal) < 0.01;
+            if (alreadySynced) {
+                await new Promise((resolve) => connection.rollback(() => resolve()));
+                connection.release();
+                return {
+                    message: "Order is already confirmed",
+                    alreadyConfirmed: true,
+                    invNo: po.invNo,
+                    processOrderId: poId,
+                    orderId: po.actualOrderId,
+                    nextOrder: null,
+                };
+            }
+
+            const syncedCreditPaid = round2(Math.min(oldCreditPaid, newFullTotal));
+            const syncedMoneyPaid = round2(Math.max(0, newFullTotal - syncedCreditPaid));
+            await q(
+                connection,
+                `UPDATE processorders
+                 SET total = ?, fullTotal = ?, discount = ?,
+                     isPaid = 1, amount = ?, creditPaid = ?, moneyPaid = ?
+                     ${syncedMoneyPaid > 0 ? ", paymentMethod = 'Card'" : ""}
+                 WHERE id = ?`,
+                [
+                    newOrderTotal,
+                    newFullTotal,
+                    newDiscount,
+                    newFullTotal,
+                    syncedCreditPaid,
+                    syncedMoneyPaid,
+                    poId,
+                ],
+            );
+            await orderDao.ensureProcessOrderQrCodeWithTransaction(connection, po);
+            await new Promise((resolve, reject) =>
+                connection.commit((err) => (err ? reject(err) : resolve())),
+            );
+            connection.release();
+
+            return {
+                status: true,
+                message: "Order confirmed successfully",
+                invNo: po.invNo,
+                processOrderId: poId,
+                orderId: po.actualOrderId,
+                total: newOrderTotal,
+                fullTotal: newFullTotal,
+                discount: newDiscount,
+                creditPaid: syncedCreditPaid,
+                moneyPaid: syncedMoneyPaid,
+                nextOrder: null,
+            };
+        }
+
+        // 5. Payment fields + wallet refund/creditPaid adjustment
         const paidFlag =
             isPaid !== null && isPaid !== undefined
                 ? Number(isPaid)
                 : Number(po.isPaid);
+        const alreadyPaid = wasOrderPaid
+            ? oldAmount > 0
+                ? oldAmount
+                : round2(oldCreditPaid + oldMoneyPaid)
+            : oldCreditPaid;
 
         let paymentSql = "";
         const paymentParams = [];
+        let newCreditPaid = oldCreditPaid;
+        let creditRefund = 0;
 
-        if (paidFlag === 1) {
+        if (!isSubscriptionOrder) {
+            if (paidFlag === 1) {
+                if (alreadyPaid > newFullTotal + 0.005) {
+                    // Order total decreased below paid amount -> refund diff to wallet & cap creditPaid
+                    creditRefund = round2(alreadyPaid - newFullTotal);
+                    newCreditPaid = round2(Math.min(oldCreditPaid, newFullTotal));
+                }
+                const paidAmount = newFullTotal;
+                const paidMoney = Math.max(0, round2(paidAmount - newCreditPaid));
+                paymentSql = `, isPaid = 1, amount = ?, creditPaid = ?, moneyPaid = ?`;
+                paymentParams.push(paidAmount, newCreditPaid, paidMoney);
+                if (paidMoney > 0) {
+                    paymentSql += `, paymentMethod = 'Card'`;
+                }
+            } else {
+                // Cash (isPaid = 0), possibly with partial wallet creditPaid
+                if (oldCreditPaid > newFullTotal + 0.005) {
+                    creditRefund = round2(oldCreditPaid - newFullTotal);
+                    newCreditPaid = newFullTotal;
+                    paymentSql = `, creditPaid = ?`;
+                    paymentParams.push(newCreditPaid);
+                }
+            }
+
+            if (creditRefund > 0 && po.userId) {
+                await applyCreditChange(
+                    (sql, params) => q(connection, sql, params),
+                    po.userId,
+                    creditRefund,
+                );
+            }
+        } else if (paidFlag === 1) {
             const paidAmount =
                 newTotal !== null &&
                 newTotal !== undefined &&
                 !isNaN(parseFloat(newTotal))
                     ? round2(parseFloat(newTotal))
                     : newFullTotal;
-            const paidMoney = Math.max(0, round2(paidAmount - creditPaid));
+            const paidMoney = Math.max(0, round2(paidAmount - oldCreditPaid));
             paymentSql = `, isPaid = 1, amount = ?, moneyPaid = ?`;
             paymentParams.push(paidAmount, paidMoney);
             if (paidMoney > 0) {
@@ -2267,12 +2382,14 @@ exports.confirmOrderWithLivePricesDao = async ({
 exports.cancelOrderBeforeConfirmDao = async ({
     orderId,
     processOrderId,
+    sheduleDate = null,
     userId,
 }) => {
     if ((!orderId && !processOrderId) || !userId) {
         throw new Error("orderId or processOrderId and userId are required");
     }
 
+    const orderDao = require("./order.dao");
     const pool = db.collectionofficer;
 
     // Promise helpers
@@ -2296,20 +2413,166 @@ exports.cancelOrderBeforeConfirmDao = async ({
         new Promise((res, rej) => conn.commit((e) => (e ? rej(e) : res())));
     const rollback = (conn) => new Promise((res) => conn.rollback(() => res()));
 
-    // 0. Find the process order + verify ownership (read-only)
-    const findSql = `
-        SELECT
-            po.id AS processOrderId,
-            po.orderId AS actualOrderId,
-            po.invNo
-        FROM processorders po
-        INNER JOIN orders o ON po.orderId = o.id
-        WHERE (po.id = ? OR o.id = ?) AND o.userId = ?
-        ORDER BY po.id DESC
-        LIMIT 1
-    `;
-    const searchId = processOrderId || orderId;
-    const found = await poolQuery(findSql, [searchId, searchId, userId]);
+    const targetYmd =
+        !processOrderId && orderId && sheduleDate
+            ? String(sheduleDate).trim().slice(0, 10)
+            : null;
+
+    // 0. Find the matching processorders row when processOrderId is given or sheduleDate is not scoped
+    let found = [];
+    if (targetYmd) {
+        found = await poolQuery(
+            `SELECT
+                po.id AS processOrderId,
+                po.orderId AS actualOrderId,
+                po.invNo
+             FROM processorders po
+             INNER JOIN orders o ON po.orderId = o.id
+             WHERE po.orderId = ?
+               AND DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') = ?
+               AND o.userId = ?
+             ORDER BY po.id DESC
+             LIMIT 1`,
+            [orderId, targetYmd, userId],
+        );
+
+        // No processorders row exists yet for this 2nd+ recurring delivery date:
+        // create a Cancelled processorders record for targetYmd without modifying ordersubcriptions.
+        if (!found || found.length === 0) {
+            const connection = await getConnection();
+            try {
+                await begin(connection);
+
+                const [existingAfterLock] = [
+                    await run(
+                        connection,
+                        `SELECT po.id AS processOrderId, po.status
+                         FROM processorders po
+                         INNER JOIN orders o ON po.orderId = o.id
+                         WHERE po.orderId = ?
+                           AND DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') = ?
+                           AND o.userId = ?
+                         ORDER BY po.id DESC
+                         LIMIT 1
+                         FOR UPDATE`,
+                        [orderId, targetYmd, userId],
+                    ),
+                ];
+
+                if (existingAfterLock && existingAfterLock.length > 0) {
+                    const existingStatus = String(existingAfterLock[0].status || "")
+                        .trim()
+                        .toLowerCase();
+                    if (existingStatus === "cancelled") {
+                        throw new Error("Order is already cancelled");
+                    }
+                } else {
+                    const ordRows = await run(
+                        connection,
+                        `SELECT id, userId, ordType, isPackage
+                         FROM orders
+                         WHERE id = ? AND userId = ?
+                         LIMIT 1
+                         FOR UPDATE`,
+                        [orderId, userId],
+                    );
+                    if (!ordRows || ordRows.length === 0) {
+                        throw new Error(
+                            "Order not found or you do not have permission to cancel this order",
+                        );
+                    }
+
+                    const tplRows = await run(
+                        connection,
+                        `SELECT MIN(id) AS templateId
+                         FROM processorders
+                         WHERE orderId = ?`,
+                        [orderId],
+                    );
+                    const templateId = tplRows?.[0]?.templateId || null;
+
+                    const created = await orderDao.createProcessOrderWithTransactionDao(
+                        connection,
+                        {
+                            orderId: Number(orderId),
+                            sourceProcessOrderId: templateId,
+                            resolveFromOrder: true,
+                            progressSubscription: false,
+                            status: "Cancelled",
+                            sheduleDate: targetYmd,
+                            isConfirmed: 0,
+                            skipQrCode: true,
+                            isCoupon: 0,
+                            couponId: null,
+                            couponType: null,
+                            couponValue: 0,
+                            isPaid: 0,
+                            amount: 0,
+                            creditPaid: 0,
+                            moneyPaid: 0,
+                        },
+                    );
+
+                    await run(
+                        connection,
+                        `UPDATE processorders
+                         SET status = 'Cancelled',
+                             isPaid = 0,
+                             amount = 0,
+                             creditPaid = 0,
+                             moneyPaid = 0,
+                             isConfirmed = 0
+                         WHERE id = ?`,
+                        [created.insertId],
+                    );
+
+                    await commit(connection);
+                    connection.release();
+
+                    return {
+                        message: "Order cancelled successfully",
+                        processOrderId: created.insertId,
+                        orderId: Number(orderId),
+                        invNo: created.invNo,
+                        status: "Cancelled",
+                        refundCreditAmount: 0,
+                        newCreditBalance: null,
+                    };
+                }
+
+                await rollback(connection);
+                connection.release();
+            } catch (err) {
+                await rollback(connection);
+                connection.release();
+                throw err;
+            }
+        }
+    } else {
+        const findSql = processOrderId
+            ? `SELECT
+                po.id AS processOrderId,
+                po.orderId AS actualOrderId,
+                po.invNo
+               FROM processorders po
+               INNER JOIN orders o ON po.orderId = o.id
+               WHERE po.id = ? AND o.userId = ?
+               LIMIT 1`
+            : `SELECT
+                po.id AS processOrderId,
+                po.orderId AS actualOrderId,
+                po.invNo
+               FROM processorders po
+               INNER JOIN orders o ON po.orderId = o.id
+               WHERE (po.id = ? OR o.id = ?) AND o.userId = ?
+               ORDER BY po.id DESC
+               LIMIT 1`;
+        const searchId = processOrderId || orderId;
+        const findParams = processOrderId
+            ? [processOrderId, userId]
+            : [searchId, searchId, userId];
+        found = await poolQuery(findSql, findParams);
+    }
 
     if (!found || found.length === 0) {
         throw new Error(

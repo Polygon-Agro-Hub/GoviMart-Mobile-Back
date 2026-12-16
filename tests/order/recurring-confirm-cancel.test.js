@@ -1163,4 +1163,180 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
     expect(mockConn.rollback).toHaveBeenCalledTimes(1);
     expect(mockConn.commit).not.toHaveBeenCalled();
   });
+
+  test("confirmOrderWithLivePricesDao updates creditPaid and refunds difference to marketplaceusers.creditBalance when total decreases below paid credit amount", async () => {
+    const { executed, state } = createFakeTxEnv((sql, _params, cb) => {
+      const clean = sql.replace(/\s+/g, " ").trim();
+      if (clean.includes("FROM processorders po INNER JOIN orders o") && clean.includes("FOR UPDATE")) {
+        return cb(null, [
+          {
+            processOrderId: 1601,
+            invNo: "INV-1601",
+            qrCode: "https://cdn.example.com/qr.png",
+            sheduleDate: "2026-12-19",
+            actualOrderId: 910,
+            paymentMethod: "Card",
+            isPaid: 1,
+            isConfirmed: 0,
+            amount: 1000,
+            moneyPaid: 0,
+            creditPaid: 1000,
+            oldTotal: 1100,
+            oldFullTotal: 1000,
+            oldDiscount: 100,
+            isCoupon: 0,
+            couponType: null,
+            couponValue: 0,
+            deliveryCharge: 0,
+            curDlvrCharge: null,
+            delivaryMethod: "Delivery",
+            ordType: "Regular",
+            isPackage: 0,
+            userId: 77,
+          },
+        ]);
+      }
+      if (clean.includes("FROM orderadditionalitems oai")) {
+        // 1kg @ 800 normal, 700 discounted => newOrderTotal=800, newFullTotal=700, newDiscount=100
+        return cb(null, [
+          { id: 1, productId: 50, qty: 1, unit: "kg", normalPrice: 800, discountedPrice: 700, discount: 100, unitType: "kg" },
+        ]);
+      }
+      if (clean.startsWith("UPDATE")) return cb(null, { affectedRows: 1 });
+      return cb(null, []);
+    });
+
+    const result = await packageReviewDao.confirmOrderWithLivePricesDao({
+      processOrderId: 1601,
+      userId: 77,
+    });
+
+    expect(state.committed).toBe(true);
+    expect(result.fullTotal).toBe(700);
+    expect(result.discount).toBe(100);
+    expect(result.total).toBe(800);
+
+    const poUpd = executed.find((e) => e.sql.startsWith("UPDATE processorders SET total = ?"));
+    expect(poUpd).toBeTruthy();
+    // total=800, fullTotal=700, discount=100, amount=700, creditPaid=700, moneyPaid=0
+    expect(poUpd.params.slice(0, 6)).toEqual([800, 700, 100, 700, 700, 0]);
+
+    const creditUpd = executed.find((e) => e.sql.includes("UPDATE marketplaceusers SET creditBalance = creditBalance + ?"));
+    expect(creditUpd).toBeTruthy();
+    expect(creditUpd.params).toEqual([300, 77]);
+  });
+
+  test("confirmOrderWithLivePricesDao updates creditPaid, moneyPaid, total, fullTotal, and discount when total increases (even after markOrderPaidDao already set isConfirmed=1)", async () => {
+    const { executed, state } = createFakeTxEnv((sql, _params, cb) => {
+      const clean = sql.replace(/\s+/g, " ").trim();
+      if (clean.includes("FROM processorders po INNER JOIN orders o") && clean.includes("FOR UPDATE")) {
+        return cb(null, [
+          {
+            processOrderId: 1602,
+            invNo: "INV-1602",
+            qrCode: "https://cdn.example.com/qr.png",
+            sheduleDate: "2026-12-19",
+            actualOrderId: 911,
+            paymentMethod: "Card",
+            isPaid: 1,
+            isConfirmed: 1, // e.g., markOrderPaidDao webhook fired before confirmOrderWithLivePrices
+            amount: 1000,
+            moneyPaid: 400,
+            creditPaid: 600,
+            oldTotal: 1050,
+            oldFullTotal: 1000,
+            oldDiscount: 50,
+            isCoupon: 0,
+            couponType: null,
+            couponValue: 0,
+            deliveryCharge: 0,
+            curDlvrCharge: null,
+            delivaryMethod: "Delivery",
+            ordType: "Regular",
+            isPackage: 0,
+            userId: 78,
+          },
+        ]);
+      }
+      if (clean.includes("FROM orderadditionalitems oai")) {
+        // 1kg @ 1500 normal, 1300 discounted => total=1500, fullTotal=1300, discount=200
+        return cb(null, [
+          { id: 2, productId: 51, qty: 1, unit: "kg", normalPrice: 1500, discountedPrice: 1300, discount: 200, unitType: "kg" },
+        ]);
+      }
+      if (clean.startsWith("UPDATE")) return cb(null, { affectedRows: 1 });
+      return cb(null, []);
+    });
+
+    const result = await packageReviewDao.confirmOrderWithLivePricesDao({
+      processOrderId: 1602,
+      userId: 78,
+      newTotal: 1300,
+      isPaid: 1,
+    });
+
+    expect(state.committed).toBe(true);
+    expect(result.status).toBe(true);
+    expect(result.total).toBe(1500);
+    expect(result.fullTotal).toBe(1300);
+    expect(result.discount).toBe(200);
+    expect(result.creditPaid).toBe(600);
+    expect(result.moneyPaid).toBe(700);
+
+    const poUpd = executed.find((e) => e.sql.startsWith("UPDATE processorders SET total = ?"));
+    expect(poUpd).toBeTruthy();
+    expect(poUpd.params).toEqual([1500, 1300, 200, 1300, 600, 700, 1602]);
+    expect(executed.some((e) => e.sql.includes("UPDATE marketplaceusers SET creditBalance"))).toBe(false);
+  });
+
+  test("cancelOrderBeforeConfirmDao cancels 2nd+ recurring delivery date (processOrderId=null, sheduleDate) even when Order #1 is already confirmed/cancelled, without updating ordersubcriptions", async () => {
+    db.collectionofficer.query.mockImplementation((_sql, _params, cb) => {
+      // No processorders row exists yet for the 2nd recurring date ("2026-12-26")
+      cb(null, []);
+    });
+
+    const { executed, state } = createFakeTxEnv((sql, _params, cb) => {
+      const clean = sql.replace(/\s+/g, " ").trim();
+      if (clean.includes("SELECT @new_inv_no")) return cb(null, [{ inv_no: "INV-1701" }]);
+      if (clean.includes("generate_invoice_number")) return cb(null, []);
+      if (clean.includes("DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') = ?")) return cb(null, []);
+      if (clean.includes("FROM orders WHERE id = ? AND userId = ? LIMIT 1 FOR UPDATE")) {
+        return cb(null, [{ id: 920, userId: 66, ordType: "Subscription", isPackage: 1 }]);
+      }
+      if (clean.includes("SELECT MIN(id) AS templateId FROM processorders")) {
+        return cb(null, [{ templateId: 1700 }]);
+      }
+      if (clean.includes("FROM orders WHERE id = ? LIMIT 1")) {
+        return cb(null, [{ id: 920, userId: 66, ordType: "Subscription", isPackage: 1, delivaryMethod: "Delivery" }]);
+      }
+      if (clean.includes("FROM processorders WHERE orderId = ? ORDER BY id DESC")) {
+        return cb(null, [{ id: 1700, creditPaid: 0, moneyPaid: 1190, amount: 1190, isPaid: 1, paymentMethod: "Card", deliveryCharge: 0 }]);
+      }
+      if (clean.includes("FROM ordersubcriptions WHERE orderId = ? LIMIT 1 FOR UPDATE")) {
+        return cb(null, [{ id: 60, orderId: 920, packPrice: 1190, allocatedAmount: 4760, usedallocated: 3570, ordCount: 4, remainOrdCount: 3, grpStatus: "Active" }]);
+      }
+      if (clean.includes("FROM orderpackage op WHERE op.orderId = ?")) {
+        return cb(null, [{ packageId: 12, qty: 1 }]);
+      }
+      if (clean.startsWith("INSERT INTO processorders")) return cb(null, { insertId: 1701 });
+      if (clean.startsWith("INSERT INTO orderpackage")) return cb(null, { insertId: 500 });
+      if (clean.startsWith("UPDATE processorders")) return cb(null, { affectedRows: 1 });
+      return cb(null, []);
+    });
+
+    const res = await packageReviewDao.cancelOrderBeforeConfirmDao({
+      orderId: 920,
+      processOrderId: null,
+      sheduleDate: "2026-12-26",
+      userId: 66,
+    });
+
+    expect(state.committed).toBe(true);
+    expect(res.status).toBe("Cancelled");
+    expect(res.processOrderId).toBe(1701);
+    expect(res.refundCreditAmount).toBe(0);
+    expect(executed.some((e) => e.sql.startsWith("INSERT INTO processorders"))).toBe(true);
+    expect(executed.some((e) => e.sql.startsWith("UPDATE ordersubcriptions"))).toBe(false);
+    expect(executed.some((e) => e.sql.includes("UPDATE marketplaceusers SET creditBalance"))).toBe(false);
+  });
 });
