@@ -773,7 +773,7 @@ exports.confirmPackageReviewDao = ({
     updatedAdditionalItems = [],
     deletedAdditionalItemIds = [],
     packages = [],
-    packageReviewValues = [], 
+    packageReviewValues = [],
 }) => {
     return new Promise((resolve, reject) => {
         db.collectionofficer.getConnection((connErr, connection) => {
@@ -1791,7 +1791,7 @@ exports.cancelOrderDao = async ({ orderId, processOrderId, userId }) => {
             );
             if (notifInsertRes?.insertId) {
                 markNotificationDispatched(notifInsertRes.insertId);
-                recordDispatchedNotificationDao(notifInsertRes.insertId).catch(() => {});
+                recordDispatchedNotificationDao(notifInsertRes.insertId).catch(() => { });
             }
         } catch (notifErr) {
             console.error("❌ Error inserting ordernotfication on cancel:", notifErr);
@@ -2009,21 +2009,21 @@ exports.confirmOrderWithLivePricesDao = async ({
                         couponValue: 0,
                         ...(isSubOrd
                             ? {
-                                  paymentMethod: "Card",
-                                  isPaid: 1,
-                                  deliveryCharge: 0,
-                              }
+                                paymentMethod: "Card",
+                                isPaid: 1,
+                                deliveryCharge: 0,
+                            }
                             : {
-                                  ...(isPaid !== null && isPaid !== undefined
-                                      ? { isPaid: Number(isPaid) }
-                                      : {}),
-                                  ...(newTotal !== null && newTotal !== undefined
-                                      ? {
-                                            amount: Number(isPaid) === 1 ? round2(newTotal) : 0,
-                                            moneyPaid: Number(isPaid) === 1 ? round2(newTotal) : 0,
-                                        }
-                                      : {}),
-                              }),
+                                ...(isPaid !== null && isPaid !== undefined
+                                    ? { isPaid: Number(isPaid) }
+                                    : {}),
+                                ...(newTotal !== null && newTotal !== undefined
+                                    ? {
+                                        amount: Number(isPaid) === 1 ? round2(newTotal) : 0,
+                                        moneyPaid: Number(isPaid) === 1 ? round2(newTotal) : 0,
+                                    }
+                                    : {}),
+                            }),
                     },
                 );
 
@@ -2145,7 +2145,7 @@ exports.confirmOrderWithLivePricesDao = async ({
             for (const p of pkgRows) {
                 packageTotal = round2(
                     packageTotal +
-                        (parseFloat(p.packageFee) || 0) * (parseInt(p.qty, 10) || 1),
+                    (parseFloat(p.packageFee) || 0) * (parseInt(p.qty, 10) || 1),
                 );
             }
         }
@@ -2313,8 +2313,8 @@ exports.confirmOrderWithLivePricesDao = async ({
         } else if (paidFlag === 1) {
             const paidAmount =
                 newTotal !== null &&
-                newTotal !== undefined &&
-                !isNaN(parseFloat(newTotal))
+                    newTotal !== undefined &&
+                    !isNaN(parseFloat(newTotal))
                     ? round2(parseFloat(newTotal))
                     : newFullTotal;
             const paidMoney = Math.max(0, round2(paidAmount - oldCreditPaid));
@@ -2418,7 +2418,7 @@ exports.cancelOrderBeforeConfirmDao = async ({
             ? String(sheduleDate).trim().slice(0, 10)
             : null;
 
-    // 0. Find the matching processorders row when processOrderId is given or sheduleDate is not scoped
+    // 0. Find the matching processorders row
     let found = [];
     if (targetYmd) {
         found = await poolQuery(
@@ -2436,52 +2436,53 @@ exports.cancelOrderBeforeConfirmDao = async ({
             [orderId, targetYmd, userId],
         );
 
-        // No processorders row exists yet for this 2nd+ recurring delivery date:
-        // create a Cancelled processorders record for targetYmd without modifying ordersubcriptions.
+        // No row yet for this delivery date: create it as Cancelled
+        // without modifying ordersubcriptions.
         if (!found || found.length === 0) {
             const connection = await getConnection();
             try {
                 await begin(connection);
 
-                const [existingAfterLock] = [
-                    await run(
-                        connection,
-                        `SELECT po.id AS processOrderId, po.status
-                         FROM processorders po
-                         INNER JOIN orders o ON po.orderId = o.id
-                         WHERE po.orderId = ?
-                           AND DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') = ?
-                           AND o.userId = ?
-                         ORDER BY po.id DESC
-                         LIMIT 1
-                         FOR UPDATE`,
-                        [orderId, targetYmd, userId],
-                    ),
-                ];
+                // Lock the parent order first so two cancel requests
+                // cannot both create a row for the same date
+                const ordRows = await run(
+                    connection,
+                    `SELECT id, userId, ordType, isPackage
+                     FROM orders
+                     WHERE id = ? AND userId = ?
+                     LIMIT 1
+                     FOR UPDATE`,
+                    [orderId, userId],
+                );
+                if (!ordRows || ordRows.length === 0) {
+                    throw new Error(
+                        "Order not found or you do not have permission to cancel this order",
+                    );
+                }
 
-                if (existingAfterLock && existingAfterLock.length > 0) {
-                    const existingStatus = String(existingAfterLock[0].status || "")
+                const existing = await run(
+                    connection,
+                    `SELECT id AS processOrderId, orderId AS actualOrderId, invNo, status
+                     FROM processorders
+                     WHERE orderId = ?
+                       AND DATE_FORMAT(sheduleDate, '%Y-%m-%d') = ?
+                     ORDER BY id DESC
+                     LIMIT 1
+                     FOR UPDATE`,
+                    [orderId, targetYmd],
+                );
+
+                if (existing && existing.length > 0) {
+                    const existingStatus = String(existing[0].status || "")
                         .trim()
                         .toLowerCase();
                     if (existingStatus === "cancelled") {
                         throw new Error("Order is already cancelled");
                     }
+                    // Row was created in the meantime: cancel it in the normal flow below
+                    found = existing;
+                    await rollback(connection);
                 } else {
-                    const ordRows = await run(
-                        connection,
-                        `SELECT id, userId, ordType, isPackage
-                         FROM orders
-                         WHERE id = ? AND userId = ?
-                         LIMIT 1
-                         FOR UPDATE`,
-                        [orderId, userId],
-                    );
-                    if (!ordRows || ordRows.length === 0) {
-                        throw new Error(
-                            "Order not found or you do not have permission to cancel this order",
-                        );
-                    }
-
                     const tplRows = await run(
                         connection,
                         `SELECT MIN(id) AS templateId
@@ -2490,6 +2491,8 @@ exports.cancelOrderBeforeConfirmDao = async ({
                         [orderId],
                     );
                     const templateId = tplRows?.[0]?.templateId || null;
+
+                    const isSubOrder = isSubscriptionOrdType(ordRows[0].ordType);
 
                     const created = await orderDao.createProcessOrderWithTransactionDao(
                         connection,
@@ -2506,31 +2509,19 @@ exports.cancelOrderBeforeConfirmDao = async ({
                             couponId: null,
                             couponType: null,
                             couponValue: 0,
-                            isPaid: 0,
-                            amount: 0,
-                            creditPaid: 0,
-                            moneyPaid: 0,
+                            // Subscription: send no payment values, so the DAO fills
+                            // isPaid = 1 and amount / creditPaid / moneyPaid from packPrice.
+                            // Regular: nothing was paid, so keep zero.
+                            ...(isSubOrder
+                                ? {}
+                                : { isPaid: 0, amount: 0, creditPaid: 0, moneyPaid: 0 }),
                         },
                     );
 
-                    // New row for this date: it has no earlier payment values to keep
-                    await run(
-                        connection,
-                        `UPDATE processorders
-                         SET status = 'Cancelled',
-                             isPaid = 0,
-                             amount = 0,
-                             creditPaid = 0,
-                             moneyPaid = 0,
-                             isConfirmed = 0
-                         WHERE id = ?`,
-                        [created.insertId],
-                    );
-
                     await commit(connection);
-                    connection.release();
 
                     return {
+                        success: true,
                         message: "Order cancelled successfully",
                         processOrderId: created.insertId,
                         orderId: Number(orderId),
@@ -2540,13 +2531,11 @@ exports.cancelOrderBeforeConfirmDao = async ({
                         newCreditBalance: null,
                     };
                 }
-
-                await rollback(connection);
-                connection.release();
             } catch (err) {
                 await rollback(connection);
-                connection.release();
                 throw err;
+            } finally {
+                connection.release();
             }
         }
     } else {
@@ -2645,16 +2634,14 @@ exports.cancelOrderBeforeConfirmDao = async ({
             }
         }
 
-        // 2. Refundable credit: for Subscription orders, do not refund the package
-        // subscription credit already accounted for in ordersubcriptions allocation;
-        // only refund any excess separately charged credit above packPrice.
+        // 2. Refundable credit: for subscriptions, only the excess above packPrice
         const rawCreditPaid = parseFloat(order.creditPaid) || 0;
         const refundCreditAmount = isSubscriptionOrder
             ? round2(Math.max(0, rawCreditPaid - subAllocatedPackPrice))
             : rawCreditPaid;
 
         // 3. Mark as Cancelled. isPaid, amount, creditPaid and moneyPaid
-        // keep their existing values for all order types.
+        // keep their existing values.
         const cancelResult = await run(
             connection,
             `UPDATE processorders
@@ -2677,7 +2664,7 @@ exports.cancelOrderBeforeConfirmDao = async ({
                 [refundCreditAmount, userId],
             );
 
-            // If no user row was updated the credit would be lost: roll back the cancel
+            // If no user row was updated the credit would be lost: roll back
             if (!creditUpdate || creditUpdate.affectedRows !== 1) {
                 throw new Error(
                     "Could not return the credit to your balance. Order was not cancelled.",
@@ -2707,7 +2694,7 @@ exports.cancelOrderBeforeConfirmDao = async ({
             );
             if (notifInsertRes?.insertId) {
                 markNotificationDispatched(notifInsertRes.insertId);
-                recordDispatchedNotificationDao(notifInsertRes.insertId).catch(() => {});
+                recordDispatchedNotificationDao(notifInsertRes.insertId).catch(() => { });
             }
         } catch (notifErr) {
             console.error("❌ Error inserting ordernotfication on cancel:", notifErr);
