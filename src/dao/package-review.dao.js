@@ -2437,13 +2437,13 @@ exports.cancelOrderBeforeConfirmDao = async ({
         );
 
         // No row yet for this delivery date: create it as Cancelled
-        // without modifying ordersubcriptions.
+        // and reduce remainOrdCount only
         if (!found || found.length === 0) {
             const connection = await getConnection();
             try {
                 await begin(connection);
 
-                // Lock the parent order first so two cancel requests
+                // Lock the parent order so two cancel requests
                 // cannot both create a row for the same date
                 const ordRows = await run(
                     connection,
@@ -2483,6 +2483,28 @@ exports.cancelOrderBeforeConfirmDao = async ({
                     found = existing;
                     await rollback(connection);
                 } else {
+                    // The date must be one of the scheduled delivery dates
+                    const scheduleRows = await run(
+                        connection,
+                        `SELECT allSheduleDates
+                         FROM ordersubcriptions
+                         WHERE orderId = ?
+                         LIMIT 1
+                         FOR UPDATE`,
+                        [orderId],
+                    );
+                    const rawDates = scheduleRows?.[0]?.allSheduleDates;
+                    const datesText =
+                        typeof rawDates === "string"
+                            ? rawDates
+                            : JSON.stringify(rawDates || []);
+
+                    if (!datesText.includes(`"${targetYmd}"`)) {
+                        throw new Error(
+                            "This date is not a scheduled delivery for this order",
+                        );
+                    }
+
                     const tplRows = await run(
                         connection,
                         `SELECT MIN(id) AS templateId
@@ -2500,6 +2522,7 @@ exports.cancelOrderBeforeConfirmDao = async ({
                             orderId: Number(orderId),
                             sourceProcessOrderId: templateId,
                             resolveFromOrder: true,
+                            // false: usedallocated must not change on cancel
                             progressSubscription: false,
                             status: "Cancelled",
                             sheduleDate: targetYmd,
@@ -2509,13 +2532,22 @@ exports.cancelOrderBeforeConfirmDao = async ({
                             couponId: null,
                             couponType: null,
                             couponValue: 0,
-                            // Subscription: send no payment values, so the DAO fills
-                            // isPaid = 1 and amount / creditPaid / moneyPaid from packPrice.
-                            // Regular: nothing was paid, so keep zero.
+                            // Subscription: the DAO fills isPaid = 1 and
+                            // amount / creditPaid / moneyPaid from packPrice.
+                            // Recurring: nothing was paid, so keep zero.
                             ...(isSubOrder
                                 ? {}
                                 : { isPaid: 0, amount: 0, creditPaid: 0, moneyPaid: 0 }),
                         },
+                    );
+
+                    // Reduce remaining count only (subscription and recurring)
+                    await run(
+                        connection,
+                        `UPDATE ordersubcriptions
+                         SET remainOrdCount = GREATEST(0, COALESCE(remainOrdCount, 0) - 1)
+                         WHERE orderId = ?`,
+                        [orderId],
                     );
 
                     await commit(connection);
@@ -2570,6 +2602,8 @@ exports.cancelOrderBeforeConfirmDao = async ({
         );
     }
 
+    // Existing row: it was already counted in remainOrdCount when it was
+    // created, so the count is not reduced again here
     const pOrderId = found[0].processOrderId;
     const actualOrderId = found[0].actualOrderId;
     const invNo = found[0].invNo;
@@ -2640,8 +2674,7 @@ exports.cancelOrderBeforeConfirmDao = async ({
             ? round2(Math.max(0, rawCreditPaid - subAllocatedPackPrice))
             : rawCreditPaid;
 
-        // 3. Mark as Cancelled. isPaid, amount, creditPaid and moneyPaid
-        // keep their existing values.
+        // 3. Mark as Cancelled. Payment columns keep their existing values.
         const cancelResult = await run(
             connection,
             `UPDATE processorders
