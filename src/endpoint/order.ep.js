@@ -126,6 +126,49 @@ exports.pauseOrders = async (req, res) => {
     }
 };
 
+exports.getPausedDates = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const { orderId } = req.params;
+
+        const pausedData = await RetailOrderDao.getPausedDatesDao(orderId, userId);
+
+        res.status(200).json({
+            status: true,
+            message: "Paused dates fetched successfully.",
+            ...pausedData,
+            data: pausedData,
+        });
+    } catch (err) {
+        console.error("❌ Error fetching paused dates:", req.params.orderId, err);
+        res.status(err.statusCode || 500).json({
+            status: false,
+            message: err.statusCode ? err.message : "Failed to fetch paused dates.",
+        });
+    }
+};
+
+exports.cancelSubscription = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const { orderId } = req.body;
+
+        const result = await RetailOrderDao.cancelSubscriptionDao(orderId, userId);
+
+        res.status(200).json({
+            status: true,
+            message: "Subscription cancelled successfully.",
+            data: result,
+        });
+    } catch (err) {
+        console.error("❌ Error cancelling subscription:", req.body?.orderId, err);
+        res.status(err.statusCode || 500).json({
+            status: false,
+            message: err.statusCode ? err.message : "Failed to cancel subscription.",
+        });
+    }
+};
+
 exports.getRetailOrderById = async (req, res) => {
     try {
         const { orderId } = req.params;
@@ -1222,7 +1265,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
                         packPrice:
                             isSubscriptionOrder && subscriptionSinglePackagePrice !== null
                                 ? subscriptionSinglePackagePrice
-                                : (hasPackages ? calculatedPackagesTotal : null),
+                                : null,
                         ordCount: totalOrderCount,
                         remainOrdCount: remainingOrderCount,
                         grpStatus: "Active",
@@ -1606,6 +1649,39 @@ exports.getOrdersForSheduleDateEndpoint = asyncHandler(async (req, res) => {
         orders: result.orders,
     });
 });
+
+const sendSubscriptionDeliveryError = (res, err, fallbackMsg) => {
+    console.error("❌ [SubscriptionDelivery] Error:", err);
+    const statusCode = err?.statusCode || (err?.message === "Invalid orderId or sheduleDate" ? 400 : 500);
+    return res.status(statusCode).json({
+        status: false,
+        message: err?.message || fallbackMsg,
+    });
+};
+
+exports.getSubscriptionDeliveryConfirmation = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const buyerType = req.user?.buyerType || "Retail";
+        const { orderId, sheduleDate } = req.params;
+        const data = await RetailOrderDao.getSubscriptionDeliveryConfirmationDao({
+            orderId,
+            sheduleDate,
+            userId,
+            buyerType,
+        });
+        if (!data) {
+            return res.status(404).json({ status: false, message: "Order not found" });
+        }
+        return res.status(200).json({ status: true, data });
+    } catch (err) {
+        return sendSubscriptionDeliveryError(
+            res,
+            err,
+            "Failed to load order confirmation",
+        );
+    }
+};
 
 /**
  * POST /api/order/pay-reminder-order
