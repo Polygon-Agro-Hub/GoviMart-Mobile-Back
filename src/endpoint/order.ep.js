@@ -1265,7 +1265,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
                         packPrice:
                             isSubscriptionOrder && subscriptionSinglePackagePrice !== null
                                 ? subscriptionSinglePackagePrice
-                                : (hasPackages ? calculatedPackagesTotal : null),
+                                : null,
                         ordCount: totalOrderCount,
                         remainOrdCount: remainingOrderCount,
                         grpStatus: "Active",

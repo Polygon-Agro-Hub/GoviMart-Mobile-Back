@@ -411,7 +411,7 @@ exports.getPausableDatesDao = async (orderId, userId) => {
     const promiseDb = db.collectionofficer.promise();
 
     const [rows] = await promiseDb.query(
-        `SELECT o.id AS orderId, os.grpStatus AS grpStatus, os.allSheduleDates AS allSheduleDates
+        `SELECT o.id AS orderId, os.grpStatus AS grpStatus, os.allSheduleDates AS allSheduleDates, os.lastSheduleDate AS lastSheduleDate
          FROM orders o
          JOIN ordersubcriptions os ON os.orderId = o.id
          WHERE o.id = ? AND o.userId = ?
@@ -428,7 +428,11 @@ exports.getPausableDatesDao = async (orderId, userId) => {
     const status = sub.grpStatus || "Active";
     const canPause = String(status).toLowerCase() === "active";
 
-    const allDates = parseScheduleDates(sub.allSheduleDates);
+    const parsedAllDates = parseScheduleDates(sub.allSheduleDates);
+    const lastDate = toColomboDateStr(sub.lastSheduleDate);
+    const allDates = lastDate
+        ? parsedAllDates.filter((d) => d <= lastDate)
+        : parsedAllDates;
     const today = toColomboDateStr(new Date());
     const pausedDateList = pausedRows.map((r) => r.pauseDate);
     const eligible = canPause
@@ -443,7 +447,7 @@ exports.getPausableDatesDao = async (orderId, userId) => {
         orderId: String(sub.orderId),
         status,
         canPause,
-        validUntil: allDates.length ? allDates[allDates.length - 1] : null,
+        validUntil: allDates.length ? allDates[allDates.length - 1] : lastDate,
         maxPause: PAUSE_MAX_DATES,
         dates: eligible.slice(0, PAUSE_MAX_DATES),
         nextOrderDate: eligible[PAUSE_MAX_DATES] || null, // the order after the pausable ones
