@@ -2513,6 +2513,7 @@ exports.cancelOrderBeforeConfirmDao = async ({
                         },
                     );
 
+                    // New row for this date: it has no earlier payment values to keep
                     await run(
                         connection,
                         `UPDATE processorders
@@ -2647,23 +2648,17 @@ exports.cancelOrderBeforeConfirmDao = async ({
         // 2. Refundable credit: for Subscription orders, do not refund the package
         // subscription credit already accounted for in ordersubcriptions allocation;
         // only refund any excess separately charged credit above packPrice.
-        const rawAmount = parseFloat(order.amount) || 0;
         const rawCreditPaid = parseFloat(order.creditPaid) || 0;
         const refundCreditAmount = isSubscriptionOrder
             ? round2(Math.max(0, rawCreditPaid - subAllocatedPackPrice))
             : rawCreditPaid;
 
-
-
-        // 3. Mark as Cancelled AND reset the payment columns
+        // 3. Mark as Cancelled. isPaid, amount, creditPaid and moneyPaid
+        // keep their existing values for all order types.
         const cancelResult = await run(
             connection,
             `UPDATE processorders
-             SET status = 'Cancelled',
-                 isPaid = 0,
-                 amount = 0,
-                 creditPaid = 0,
-                 moneyPaid = 0
+             SET status = 'Cancelled'
              WHERE id = ?
                AND LOWER(TRIM(status)) <> 'cancelled'`,
             [pOrderId],
@@ -2697,7 +2692,6 @@ exports.cancelOrderBeforeConfirmDao = async ({
             if (creditRows && creditRows.length > 0) {
                 newCreditBalance = parseFloat(creditRows[0].creditBalance || 0);
             }
-
         }
 
         // 5. Notifications (failures are logged but don't block the cancel)
