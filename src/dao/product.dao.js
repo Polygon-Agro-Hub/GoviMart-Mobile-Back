@@ -134,7 +134,10 @@ exports.getProductsByCategoryDaoWholesale = (category, search) => {
 exports.getAllProductDao = (search) => {
   return new Promise((resolve, reject) => {
     let sql = `
-        SELECT mp.id, mp.displayName, mp.image, mp.packageFee AS subTotal,
+        SELECT mp.id, mp.displayName, mp.image, COALESCE(mp.packageFee, 0) AS subTotal,
+               COALESCE(mp.quarterlyPrice, 0) AS quarterlyPrice,
+               COALESCE(mp.halfYearPrice, 0) AS halfYearPrice,
+               COALESCE(mp.annualPrice, 0) AS annualPrice,
                mp.packageType, DATE_FORMAT(mp.endDate, '%Y-%m-%d') AS endDate
         FROM marketplacepackages mp
         LEFT JOIN definepackage dp ON mp.id = dp.packageId
@@ -150,7 +153,7 @@ exports.getAllProductDao = (search) => {
     }
 
     sql += ` 
-    GROUP BY mp.id, mp.displayName, mp.image, mp.packageType, mp.endDate
+    GROUP BY mp.id, mp.displayName, mp.image, mp.packageFee, mp.quarterlyPrice, mp.halfYearPrice, mp.annualPrice, mp.packageType, mp.endDate
     ORDER BY mp.displayName ASC`;
 
     db.collectionofficer.query(sql, params, (err, results) => {
@@ -248,6 +251,10 @@ exports.getPackageDetailsByIdDao = (packageId) => {
         packageType,
         DATE_FORMAT(startDate, '%Y-%m-%d') AS startDate,
         DATE_FORMAT(endDate, '%Y-%m-%d') AS endDate,
+        COALESCE(packageFee, 0) AS packageFee,
+        COALESCE(quarterlyPrice, 0) AS quarterlyPrice,
+        COALESCE(halfYearPrice, 0) AS halfYearPrice,
+        COALESCE(annualPrice, 0) AS annualPrice,
         (productPrice + packingFee + serviceFee) AS subTotal
       FROM marketplacepackages
       WHERE id = ?

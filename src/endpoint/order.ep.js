@@ -2,7 +2,9 @@ const asyncHandler = require("express-async-handler");
 const RetailOrderDao = require("../dao/order.dao");
 const cartDao = require("../dao/cart.dao");
 const customerDao = require("../dao/customer.dao");
+const ProductDao = require("../dao/product.dao");
 const orderSmsService = require("../services/sms/order-sms.service");
+const giveawayVoucherEmailService = require("../services/email/giveaway-voucher-email.service");
 // Risk 4-C: server-side payment verification via gateway (do not trust client isPaid)
 const paymentGatewayFactory = require("../services/payment/payment.factory");
 
@@ -46,6 +48,123 @@ exports.getRetailOrderHistory = async (req, res) => {
         res.status(500).json({
             status: false,
             message: "Failed to fetch order history.",
+        });
+    }
+};
+
+exports.getRecurringOrderDetails = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const { parentOrderId } = req.params;
+
+        const recurringOrder = await RetailOrderDao.getRecurringOrderDetailsDao(
+            parentOrderId,
+            userId,
+        );
+
+        res.status(200).json({
+            status: true,
+            message: "Recurring order details fetched successfully.",
+            recurringOrder,
+        });
+    } catch (err) {
+        console.error(
+            "❌ Error fetching recurring order details for:",
+            req.params.parentOrderId,
+            err,
+        );
+        const msg = err?.message || String(err);
+        const notFound = /not found|unauthorized|not a recurring/i.test(msg);
+        res.status(notFound ? 404 : 500).json({
+            status: false,
+            message: notFound ? msg : "Failed to fetch recurring order details.",
+        });
+    }
+};
+
+exports.getPausableDates = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const { orderId } = req.params;
+        if(!orderId)
+            console.error("❌ error in backend: not found orderId");
+
+        const pauseInfo = await RetailOrderDao.getPausableDatesDao(orderId, userId);
+
+        res.status(200).json({
+            status: true,
+            message: "Pausable dates fetched successfully.",
+            pauseInfo,
+        });
+    } catch (err) {
+        console.error("❌ Error fetching pausable dates:", req.params.orderId, err);
+        res.status(err.statusCode || 500).json({
+            status: false,
+            message: err.statusCode ? err.message : "Failed to fetch pausable dates.",
+        });
+    }
+};
+
+exports.pauseOrders = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const { orderId, pauseDates } = req.body;
+
+        const result = await RetailOrderDao.pauseOrdersDao(orderId, userId, pauseDates);
+
+        res.status(200).json({
+            status: true,
+            message: "Orders paused successfully.",
+            data: result,
+        });
+    } catch (err) {
+        console.error("❌ Error pausing orders:", req.body?.orderId, err);
+        res.status(err.statusCode || 500).json({
+            status: false,
+            message: err.statusCode ? err.message : "Failed to pause orders.",
+        });
+    }
+};
+
+exports.getPausedDates = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const { orderId } = req.params;
+
+        const pausedData = await RetailOrderDao.getPausedDatesDao(orderId, userId);
+
+        res.status(200).json({
+            status: true,
+            message: "Paused dates fetched successfully.",
+            ...pausedData,
+            data: pausedData,
+        });
+    } catch (err) {
+        console.error("❌ Error fetching paused dates:", req.params.orderId, err);
+        res.status(err.statusCode || 500).json({
+            status: false,
+            message: err.statusCode ? err.message : "Failed to fetch paused dates.",
+        });
+    }
+};
+
+exports.cancelSubscription = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const { orderId } = req.body;
+
+        const result = await RetailOrderDao.cancelSubscriptionDao(orderId, userId);
+
+        res.status(200).json({
+            status: true,
+            message: "Subscription cancelled successfully.",
+            data: result,
+        });
+    } catch (err) {
+        console.error("❌ Error cancelling subscription:", req.body?.orderId, err);
+        res.status(err.statusCode || 500).json({
+            status: false,
+            message: err.statusCode ? err.message : "Failed to cancel subscription.",
         });
     }
 };
@@ -192,12 +311,15 @@ const validateCouponEligibility = (
         };
     }
 
-    const isVoucher = String(couponData.category || "").toLowerCase() === "vouchers";
-    const allowCount = Number(couponData.allowCount) || 0;
+    const categoryLower = String(couponData.category || "").toLowerCase();
+    const isVoucher = categoryLower === "vouchers";
+    const isGiveaway = categoryLower === "giveaway";
+    const rawAllowCount = Number(couponData.allowCount) || 0;
+    const effectiveAllowCount = isGiveaway && rawAllowCount <= 0 ? 1 : rawAllowCount;
     const usedCount = Number(couponData.usedCount) || 0;
 
-    if (isVoucher) {
-        if (allowCount <= 0 || usedCount >= allowCount) {
+    if (isVoucher || isGiveaway) {
+        if (effectiveAllowCount <= 0 || usedCount >= effectiveAllowCount) {
             return {
                 ok: false,
                 statusCode: 400,
@@ -210,13 +332,13 @@ const validateCouponEligibility = (
         return {
             ok: false,
             statusCode: 400,
-            message: isVoucher
+            message: isVoucher || isGiveaway
                 ? "You have already used this voucher."
                 : "You have already used this coupon.",
         };
     }
 
-    return { ok: true, isFreeDeliveryCoupon, isVoucher };
+    return { ok: true, isFreeDeliveryCoupon, isVoucher: isVoucher || isGiveaway };
 };
 
 exports.checkCouponAvalability = async (req, res) => {
@@ -262,17 +384,27 @@ exports.checkCouponAvalability = async (req, res) => {
         const isFreeDeliveryCoupon = eligibility.isFreeDeliveryCoupon;
         const packageOnly = isPackageOnlyCoupon(couponData.applicatedTo);
 
-        // ── Resolve cart from the DB only (never trust client totals/flags) ──
-        let effectiveCartId = req.body.cartId;
-        if (effectiveCartId) {
-            const belongsToUser = await RetailOrderDao.validateCartDao(effectiveCartId, userId);
-            if (!belongsToUser) effectiveCartId = null; // ignore foreign cartId, fall back to user's own cart
-        }
+        // ── Resolve cart or subscription package total ──────────────────────
+        let hasPackages = false;
+        let packageTotal = 0;
+        let entireOrderTotal = 0;
 
-        const dbCartObj = await RetailOrderDao.getUserCartTotalDao(userId, effectiveCartId);
-        const hasPackages = (dbCartObj?.packageCount || 0) > 0;
-        const packageTotal = dbCartObj?.packageTotal || 0;
-        const entireOrderTotal = dbCartObj?.price || 0;
+        if (req.body.isSubscription) {
+            hasPackages = true;
+            packageTotal = Number(req.body.packageTotal) || 0;
+            entireOrderTotal = packageTotal;
+        } else {
+            let effectiveCartId = req.body.cartId;
+            if (effectiveCartId) {
+                const belongsToUser = await RetailOrderDao.validateCartDao(effectiveCartId, userId);
+                if (!belongsToUser) effectiveCartId = null; // ignore foreign cartId, fall back to user's own cart
+            }
+
+            const dbCartObj = await RetailOrderDao.getUserCartTotalDao(userId, effectiveCartId);
+            hasPackages = (dbCartObj?.packageCount || 0) > 0;
+            packageTotal = dbCartObj?.packageTotal || 0;
+            entireOrderTotal = dbCartObj?.price || 0;
+        }
 
         if (packageOnly && !hasPackages) {
             return res.status(400).json({
@@ -380,7 +512,8 @@ exports.createOrder = asyncHandler(async (req, res) => {
     }
 
     const {
-        cartId, paymentMethod, grandTotal, discountAmount, deliveryCharge,
+        cartId, isSubscription, subscriptionPackageId, subscriptionPlan,
+        paymentMethod, grandTotal, discountAmount, deliveryCharge,
         creditPaid, moneyPaid, isFinalizeImdt, checkoutDetails,
         checkoutSessionId, paymentId,
     } = value;
@@ -394,21 +527,44 @@ exports.createOrder = asyncHandler(async (req, res) => {
         geoLatitude, geoLongitude, isCoupon, couponId, couponValue, couponType, couponCode,
     } = checkoutDetails;
 
-    // Resolve active cartId if missing/0
-    let effectiveCartId = cartId;
-    if (!effectiveCartId) {
-        const userCart = await cartDao.getCartByUserIdDao(userId);
-        effectiveCartId = userCart?.id;
-    }
-    if (!effectiveCartId) {
+    const isSubscriptionOrder = Boolean(isSubscription && subscriptionPlan);
+    const resolvedIsFinalizeImdt = isSubscriptionOrder
+        ? 1
+        : Number(isFinalizeImdt) === 1
+          ? 1
+          : 0;
+    const subPackageId = Number(subscriptionPackageId || checkoutDetails?.subscriptionPackageId || 0);
+
+    // Resolve active cartId if missing/0 (only for normal cart-based orders)
+    let effectiveCartId = null;
+    if (!isSubscriptionOrder) {
+        effectiveCartId = cartId;
+        if (!effectiveCartId) {
+            const userCart = await cartDao.getCartByUserIdDao(userId);
+            effectiveCartId = userCart?.id;
+        }
+        if (!effectiveCartId) {
+            return res.status(400).json({
+                status: false,
+                message: "Active cart not found for user",
+            });
+        }
+    } else if (!subPackageId || subPackageId <= 0) {
         return res.status(400).json({
             status: false,
-            message: "Active cart not found for user",
+            message: "Subscription package ID is required",
+        });
+    } else if (String(paymentMethod || "").trim().toLowerCase() === "cash") {
+        return res.status(400).json({
+            status: false,
+            message: "Cash on delivery is not available for subscription orders",
         });
     }
 
     // In-flight concurrency lock to prevent duplicate order creation (Risk 3.A)
-    const lockKey = `${userId}_${effectiveCartId}`;
+    const lockKey = isSubscriptionOrder
+        ? `${userId}_sub_${subPackageId}`
+        : `${userId}_${effectiveCartId}`;
     if (activeOrderLocks.has(lockKey)) {
         return res.status(429).json({
             status: false,
@@ -427,6 +583,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
     let resolvedFullName = (fullName && fullName !== "Customer") ? fullName : null;
     let resolvedPhoneCode1 = phoneCode1 || "+94";
     let resolvedPhone1 = phone1;
+    let profileBuyerType = null;
 
     try {
         const rawProfile = await customerDao.getAccountDetailsDao(userId);
@@ -437,6 +594,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
             resolvedFullName = resolvedFullName || profileFullName;
             resolvedPhoneCode1 = resolvedPhoneCode1 || userProfile.phoneCode || "+94";
             resolvedPhone1 = resolvedPhone1 || userProfile.phoneNumber || req.user.phoneNumber || "";
+            profileBuyerType = userProfile.buyerType || null;
         }
     } catch (e) {
         console.warn(" ⚠️ [createOrder] Profile lookup fallback failed:", e.message);
@@ -445,95 +603,144 @@ exports.createOrder = asyncHandler(async (req, res) => {
     resolvedFullName = resolvedFullName || "Customer";
     resolvedPhone1 = resolvedPhone1 || req.user.phoneNumber || "0000000000";
 
-    // ── 2. Verify cart ownership ──────────────────────────────────────────────
-    const cartBelongsToUser = await RetailOrderDao.validateCartDao(effectiveCartId, userId);
-    if (!cartBelongsToUser) {
-        // High-latency safety: Check if this user's cart was already converted to an order recently (e.g. earlier in-flight request succeeded and cleared cart)
-        try {
-            const recentOrder = await RetailOrderDao.getRecentOrderByUserDao(userId, 15);
-            if (recentOrder) {
-
-                return safeRespond(200, {
-                    status: true,
-                    message: "Order was already placed successfully",
-                    data: {
-                        orderId: recentOrder.orderId,
-                        processOrderId: recentOrder.processOrderId,
-                        invoiceNumber: recentOrder.invoiceNumber,
-                        total: recentOrder.total,
-                    },
-                });
-            }
-        } catch (recentErr) {
-            console.warn(" ⚠️ [createOrder] Error checking recent order fallback:", recentErr.message);
-        }
-
-        return safeRespond(403, {
-            status: false,
-            message: "Cart does not belong to the current user",
-        });
-    }
-
-    // Buyer type (from DB, not client) – drives SMS date gap
-    let buyerType = null;
-    try {
-        const cartRow = await cartDao.getCartByUserIdDao(userId);
-        buyerType = cartRow?.buyerType || null;
-    } catch (e) {
-        console.warn(" ⚠️ [createOrder] buyerType lookup failed:", e.message);
-    }
-
-    // ── 3. Check item availability ────────────────────────────────────────────
-    const availability = await RetailOrderDao.checkCartItemsAvailabilityDao(effectiveCartId);
-    if (availability.hasUnavailableItems) {
-        return safeRespond(409, {
-            status: false,
-            code: "ITEMS_UNAVAILABLE",
-            message: "Some cart items are no longer available. Please review your cart.",
-            disabledCount: availability.disabledCount,
-            invalidCount: availability.invalidCount,
-        });
-    }
-
-    // ── 4. Fetch cart items ───────────────────────────────────────────────────
-    const cartItems = await RetailOrderDao.getCartItemsForOrderDao(effectiveCartId);
-    if (!cartItems.length) {
-        return safeRespond(400, {
-            status: false,
-            message: "Cart is empty",
-        });
-    }
-
-    const hasPackages = cartItems.some((i) => i.itemType === "package");
+    let buyerType = profileBuyerType || null;
+    let cartItems = [];
+    let hasPackages = false;
     const isHomeDelivery = deliveryMethod === "home";
-
-    // Recalculate item prices server-side (Risk 1.A)
-    const [cartProducts, cartPackages] = await Promise.all([
-        cartDao.getCartProductsDao(effectiveCartId),
-        cartDao.getCartPackagesDao(effectiveCartId),
-    ]);
-
     let calculatedNormalItemsTotal = 0;
     let calculatedDiscountedItemsTotal = 0;
     let calculatedPackagesTotal = 0;
-    for (const p of cartProducts) {
-        const pQty = parseFloat(p.quantity) || 0;
-        const normPrice = Number(p.normalPrice || 0);
-        const discPrice = (p.discountedPrice != null && p.discountedPrice !== "" && !isNaN(Number(p.discountedPrice)) && Number(p.discountedPrice) > 0 && Number(p.discountedPrice) < normPrice)
-            ? Number(p.discountedPrice)
-            : normPrice;
-        const pUnit = (p.unit || p.unitType || "g").toLowerCase();
-        const weightMultiplier = pUnit === "kg" ? pQty : pQty / 1000;
-        calculatedNormalItemsTotal += Math.round(normPrice * weightMultiplier * 100) / 100;
-        calculatedDiscountedItemsTotal += Math.round(discPrice * weightMultiplier * 100) / 100;
-    }
-    for (const pkg of cartPackages) {
-        const pkgQty = parseFloat(pkg.quantity) || 0;
-        const pkgPrice = parseFloat(pkg.price) || 0;
-        const pkgSubtotal = Math.round(pkgPrice * pkgQty * 100) / 100;
-        calculatedNormalItemsTotal += pkgSubtotal;
-        calculatedDiscountedItemsTotal += pkgSubtotal;
-        calculatedPackagesTotal += pkgSubtotal;
+    let subscriptionWeeks = null;
+    let subscriptionSinglePackagePrice = null;
+
+    if (isSubscriptionOrder) {
+        // Direct subscription checkout: ignore any separate items in user's cart
+        const subAvail = await ProductDao.checkAvailabilityDao([], [subPackageId]);
+        if (subAvail?.packages?.[subPackageId] === false) {
+            return safeRespond(409, {
+                status: false,
+                code: "ITEMS_UNAVAILABLE",
+                message: "This subscription package is no longer available.",
+                disabledCount: 0,
+                invalidCount: 1,
+            });
+        }
+
+        const pkgDetails = await ProductDao.getPackageDetailsByIdDao(subPackageId);
+        if (!pkgDetails) {
+            return safeRespond(404, {
+                status: false,
+                message: "Subscription package not found",
+            });
+        }
+
+        const planId = String(subscriptionPlan.id || "").toLowerCase();
+        let weeklyPrice = 0;
+        let weeks = 52;
+        if (planId === "12m") {
+            weeklyPrice = Number(pkgDetails.annualPrice) || 0;
+            weeks = 52;
+        } else if (planId === "6m") {
+            weeklyPrice = Number(pkgDetails.halfYearPrice) || 0;
+            weeks = 26;
+        } else if (planId === "3m") {
+            weeklyPrice = Number(pkgDetails.quarterlyPrice) || 0;
+            weeks = 12;
+        }
+        subscriptionWeeks = weeks;
+        subscriptionSinglePackagePrice = Math.round(weeklyPrice * 100) / 100;
+
+        cartItems = [{ packageId: subPackageId, qty: 1, itemType: "package" }];
+        hasPackages = true;
+        calculatedPackagesTotal = Math.round(weeklyPrice * weeks * 100) / 100;
+        calculatedNormalItemsTotal = calculatedPackagesTotal;
+        calculatedDiscountedItemsTotal = calculatedPackagesTotal;
+    } else {
+        // ── 2. Verify cart ownership ──────────────────────────────────────────
+        const cartBelongsToUser = await RetailOrderDao.validateCartDao(effectiveCartId, userId);
+        if (!cartBelongsToUser) {
+            // High-latency safety: Check if this user's cart was already converted to an order recently (e.g. earlier in-flight request succeeded and cleared cart)
+            try {
+                const recentOrder = await RetailOrderDao.getRecentOrderByUserDao(userId, 15);
+                if (recentOrder) {
+
+                    return safeRespond(200, {
+                        status: true,
+                        message: "Order was already placed successfully",
+                        data: {
+                            orderId: recentOrder.orderId,
+                            processOrderId: recentOrder.processOrderId,
+                            invoiceNumber: recentOrder.invoiceNumber,
+                            total: recentOrder.total,
+                        },
+                    });
+                }
+            } catch (recentErr) {
+                console.warn(" ⚠️ [createOrder] Error checking recent order fallback:", recentErr.message);
+            }
+
+            return safeRespond(403, {
+                status: false,
+                message: "Cart does not belong to the current user",
+            });
+        }
+
+        // Buyer type (from DB, not client) – drives SMS date gap
+        try {
+            const cartRow = await cartDao.getCartByUserIdDao(userId);
+            buyerType = cartRow?.buyerType || buyerType || null;
+        } catch (e) {
+            console.warn(" ⚠️ [createOrder] buyerType lookup failed:", e.message);
+        }
+
+        // ── 3. Check item availability ────────────────────────────────────────
+        const availability = await RetailOrderDao.checkCartItemsAvailabilityDao(effectiveCartId);
+        if (availability.hasUnavailableItems) {
+            return safeRespond(409, {
+                status: false,
+                code: "ITEMS_UNAVAILABLE",
+                message: "Some cart items are no longer available. Please review your cart.",
+                disabledCount: availability.disabledCount,
+                invalidCount: availability.invalidCount,
+            });
+        }
+
+        // ── 4. Fetch cart items ───────────────────────────────────────────────
+        cartItems = await RetailOrderDao.getCartItemsForOrderDao(effectiveCartId);
+        if (!cartItems.length) {
+            return safeRespond(400, {
+                status: false,
+                message: "Cart is empty",
+            });
+        }
+
+        hasPackages = cartItems.some((i) => i.itemType === "package");
+
+        // Recalculate item prices server-side (Risk 1.A)
+        const [cartProducts, cartPackages] = await Promise.all([
+            cartDao.getCartProductsDao(effectiveCartId),
+            cartDao.getCartPackagesDao(effectiveCartId),
+        ]);
+
+        for (const p of cartProducts) {
+            const pQty = parseFloat(p.quantity) || 0;
+            const normPrice = Number(p.normalPrice || 0);
+            const discPrice = (p.discountedPrice != null && p.discountedPrice !== "" && !isNaN(Number(p.discountedPrice)) && Number(p.discountedPrice) > 0 && Number(p.discountedPrice) < normPrice)
+                ? Number(p.discountedPrice)
+                : normPrice;
+            const pUnit = (p.unit || p.unitType || "g").toLowerCase();
+            const weightMultiplier = pUnit === "kg" ? pQty : pQty / 1000;
+            calculatedNormalItemsTotal += Math.round(normPrice * weightMultiplier * 100) / 100;
+            calculatedDiscountedItemsTotal += Math.round(discPrice * weightMultiplier * 100) / 100;
+        }
+        for (const pkg of cartPackages) {
+            const pkgQty = parseFloat(pkg.quantity) || 0;
+            const pkgPrice = parseFloat(pkg.price) || 0;
+            const pkgSubtotal = Math.round(pkgPrice * pkgQty * 100) / 100;
+            calculatedNormalItemsTotal += pkgSubtotal;
+            calculatedDiscountedItemsTotal += pkgSubtotal;
+            calculatedPackagesTotal += pkgSubtotal;
+        }
     }
 
     const isFreeDeliveryCoupon = Boolean(
@@ -543,7 +750,9 @@ exports.createOrder = asyncHandler(async (req, res) => {
         )
     );
     const finalCouponValue = isFreeDeliveryCoupon ? 0 : (parseFloat(couponValue) || 0);
-    const finalDeliveryCharge = isFreeDeliveryCoupon ? 0 : (isHomeDelivery ? (parseFloat(deliveryCharge) || 0) : 0);
+    const finalDeliveryCharge = (isSubscriptionOrder || isFreeDeliveryCoupon)
+        ? 0
+        : (isHomeDelivery ? (parseFloat(deliveryCharge) || 0) : 0);
 
     const clientProvidedDiscount = parseFloat(discountAmount) || 0;
     const clientGrandTotal = parseFloat(grandTotal) || 0;
@@ -693,14 +902,18 @@ exports.createOrder = asyncHandler(async (req, res) => {
 
     // Normalize schedule fields
     let normScheduleType = "One Time";
-    if (scheduleType === "Once a Week" || scheduleType === "Twice a Week") {
+    if (isSubscriptionOrder) {
+        normScheduleType = "Once a Week";
+    } else if (scheduleType === "Once a Week" || scheduleType === "Twice a Week") {
         normScheduleType = scheduleType;
     } else if (scheduleType === "One Time" || scheduleType === "One Time Order") {
         normScheduleType = "One Time";
     }
 
     const effRecurringDays = selectedDays || recurringDays || [];
-    const effValidityPeriod = validityPeriod || validityWeeks || 4;
+    const effValidityPeriod = isSubscriptionOrder
+        ? subscriptionWeeks
+        : (validityPeriod || validityWeeks || 4);
 
     const parseScheduleDate = (rawDate) => {
         if (!rawDate) return null;
@@ -735,8 +948,8 @@ exports.createOrder = asyncHandler(async (req, res) => {
     }
     const earliestDateStr = toDateStr(earliestDateObj);
 
-    // ala carte only OR package + isFinalizeImdt = 1
-    const isAutoConfirmType = !hasPackages || Number(isFinalizeImdt) === 1;
+    // ala carte only OR package + isFinalizeImdt = 1 OR subscription order (on EPSD)
+    const isAutoConfirmType = !hasPackages || resolvedIsFinalizeImdt === 1 || isSubscriptionOrder;
 
     // Mirrors client: no EPSD available / package unavailable on EPSD
     const isEarliestBlocked =
@@ -835,7 +1048,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     // Claim voucher slot upfront while holding the FOR UPDATE row lock
                     if (
                         resolvedCouponId &&
-                        String(resolvedCouponCategory || "").toLowerCase() === "vouchers"
+                        ["vouchers", "giveaway"].includes(String(resolvedCouponCategory || "").toLowerCase())
                     ) {
                         const incRes = await RetailOrderDao.incrementCouponUsedCountWithTransactionDao(
                             connection,
@@ -852,6 +1065,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
                 // ── 5a. Create order ──────────────────────────────────────────
                 const orderId = await RetailOrderDao.createOrderWithTransactionDao(connection, {
                     userId,
+                    ordType: isSubscriptionOrder ? "Subscription" : "Regular",
                     delivaryMethod: deliveryMethod,
                     centerId: centerId || null,
                     buildingType: buildingType || null,
@@ -874,7 +1088,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     selectedDays: effRecurringDays,
                     sheduleTime: timeSlot || null,
                     isPackage: hasPackages ? 1 : 0,
-                    isFinalizeImdt: isFinalizeImdt || 0,
+                    isFinalizeImdt: resolvedIsFinalizeImdt,
                     latitude: geoLatitude || null,
                     longitude: geoLongitude || null,
                     companycenterId: companycenterId || null,
@@ -903,117 +1117,159 @@ exports.createOrder = asyncHandler(async (req, res) => {
                 let primaryScheduledDate = null;
                 const createdProcessOrders = [];
 
-                // Financial fields for 1st processorder (coupon applied if any)
+                // Financial fields for 1st processorder (subscriptions store only the selected single package price)
+                const processOrderBaseTotal =
+                    isSubscriptionOrder && subscriptionSinglePackagePrice !== null
+                        ? subscriptionSinglePackagePrice
+                        : calculatedGrandTotal;
                 const firstOrderFinancials = {
                     isCoupon: isCoupon ? 1 : 0,
                     couponId: isCoupon ? resolvedCouponId : null,
                     couponType: isCoupon ? resolvedCouponType || null : null,
                     couponValue: finalCouponValue,
-                    total: parseFloat((calculatedGrandTotal + effectiveProductDiscount).toFixed(2)),
-                    fullTotal: calculatedGrandTotal,
+                    total:
+                        isSubscriptionOrder && subscriptionSinglePackagePrice !== null
+                            ? subscriptionSinglePackagePrice
+                            : parseFloat((calculatedGrandTotal + effectiveProductDiscount).toFixed(2)),
+                    fullTotal: processOrderBaseTotal,
                     discount: effectiveProductDiscount,
                     deliveryCharge: finalDeliveryCharge,
                 };
 
-                // Normal financial fields for subsequent recurring processorders (orders 2..N: NO coupon applied)
-                const normalDeliveryCharge = isHomeDelivery
-                    ? (parseFloat(checkoutDetails?.normalDeliveryCharge || deliveryCharge) || 0)
-                    : 0;
-                const normalGrandTotal = Math.max(0, parseFloat((calculatedDiscountedItemsTotal + normalDeliveryCharge).toFixed(2)));
-                const normalOrderFinancials = {
-                    isCoupon: 0,
-                    couponId: null,
-                    couponType: null,
-                    couponValue: 0.0,
-                    total: parseFloat((normalGrandTotal + effectiveProductDiscount).toFixed(2)),
-                    fullTotal: normalGrandTotal,
-                    discount: effectiveProductDiscount,
-                    deliveryCharge: normalDeliveryCharge,
-                };
+                const isDateOnEpsd = (scheduleDate) =>
+                    !isEarliestBlocked &&
+                    Boolean(
+                        earliestDateStr &&
+                        scheduleDate &&
+                        toDateStr(scheduleDate) === earliestDateStr,
+                    );
 
                 const isRecurring = normScheduleType === "Once a Week" || normScheduleType === "Twice a Week";
 
                 if (isRecurring) {
-                    // Resolve all recurring order dates from calculatedOrders or by generating them
-                    const targetDates = [];
-                    if (Array.isArray(calculatedOrders) && calculatedOrders.length > 0) {
-                        for (const orderItem of calculatedOrders) {
-                            const d = parseScheduleDate(orderItem.date || orderItem.dateStr);
-                            if (d) targetDates.push(d);
-                        }
+                    // Generate all recurring/subscription schedule dates authoritatively on the backend
+                    // (strictly numWeeks occurrences per selected weekday so e.g. 12 weeks = 12 orders, never 13)
+                    const DAY_MAP = { Mo: 1, Tu: 2, We: 3, Th: 4, Fr: 5, Sa: 6, Su: 0 };
+
+                    let baseMinDate = null;
+                    if (checkoutDetails?.earliestDeliveryDate) {
+                        baseMinDate = parseScheduleDate(checkoutDetails.earliestDeliveryDate);
                     }
-
-                    if (targetDates.length === 0) {
-                        const DAY_MAP = { Mo: 1, Tu: 2, We: 3, Th: 4, Fr: 5, Sa: 6, Su: 0 };
-                        const minDate = new Date();
-                        minDate.setDate(minDate.getDate() + 3);
-                        minDate.setHours(0, 0, 0, 0);
-
-                        const daysArr = Array.isArray(effRecurringDays) && effRecurringDays.length > 0
-                            ? effRecurringDays
-                            : normScheduleType === "Twice a Week" ? ["Tu", "Sa"] : ["Tu"];
-
-                        const numWeeks = parseInt(effValidityPeriod, 10) || 4;
-                        const allComputed = [];
-
-                        daysArr.forEach((d) => {
-                            const targetDay = DAY_MAP[d] !== undefined ? DAY_MAP[d] : 2;
-                            const firstDate = new Date(minDate);
-                            while (firstDate.getDay() !== targetDay) {
-                                firstDate.setDate(firstDate.getDate() + 1);
-                            }
-                            for (let w = 0; w < numWeeks; w++) {
-                                const nextDate = new Date(firstDate);
-                                nextDate.setDate(firstDate.getDate() + w * 7);
-                                allComputed.push(nextDate);
-                            }
-                        });
-
-                        allComputed.sort((a, b) => a.getTime() - b.getTime());
-                        targetDates.push(...allComputed);
-                    }
-
-                    // Create an individual processorders row for each scheduled date
-                    // use serverVerifiedIsPaid (gateway-verified) instead of raw client claim
-                    const clientIsPaid = serverVerifiedIsPaid;
-
-                    for (let i = 0; i < targetDates.length; i++) {
-                        const sDate = targetDates[i];
-                        const isFirstOrder = i === 0;
-
-                        // Only the 1st order collects the payment today if paying up front; subsequent orders are pending
-                        const rowCreditPaid = isFirstOrder ? effectiveCredit : 0;
-                        const rowMoneyPaid = (isFirstOrder && clientIsPaid === 1)
-                            ? Math.max(0, calculatedGrandTotal - effectiveCredit) : 0;
-                        const rowAmount = (isFirstOrder && clientIsPaid === 1) ? calculatedGrandTotal : 0;
-                        const rowFinancials = isFirstOrder ? firstOrderFinancials : normalOrderFinancials;
-
-                        const proc = await RetailOrderDao.createProcessOrderWithTransactionDao(connection, {
-                            orderId,
-                            paymentMethod: paymentMethod || (isFirstOrder ? "Card" : "Cash"),
-                            isPaid: isFirstOrder ? clientIsPaid : 0,
-                            amount: rowAmount,
-                            creditPaid: rowCreditPaid,
-                            moneyPaid: rowMoneyPaid,
-                            status: "Ordered",
-                            sheduleDate: sDate,
-                            isConfirmed: shouldAutoConfirm(sDate), // <-- EPSD auto-confirm
-                            ...rowFinancials,
-                        });
-
-                        createdProcessOrders.push(proc);
-
-                        if (isFirstOrder) {
-                            primaryProcessOrderId = proc.insertId;
-                            primaryInvNo = proc.invNo;
-                            primaryScheduledDate = sDate;
-                        }
-
-                        // ── 5d. Save order items for each process order ────────
-                        await RetailOrderDao.saveOrderItemsWithTransactionDao(
-                            connection, orderId, proc.insertId, cartItems
+                    if (!baseMinDate) {
+                        const nowColombo = dayjs().tz(TZ);
+                        const isWholesaleBuyer = String(buyerType || "").toLowerCase().includes("wholesale");
+                        const isAfterCutoff = nowColombo.hour() >= 18;
+                        const baseGapDays = isWholesaleBuyer || !hasPackages ? 2 : 3;
+                        const extraGapDays = isAfterCutoff ? baseGapDays + 1 : baseGapDays;
+                        baseMinDate = new Date(
+                            nowColombo.year(),
+                            nowColombo.month(),
+                            nowColombo.date() + extraGapDays,
                         );
                     }
+                    baseMinDate.setHours(0, 0, 0, 0);
+
+                    let parsedDays = effRecurringDays;
+                    if (typeof parsedDays === "string") {
+                        try {
+                            parsedDays = JSON.parse(parsedDays);
+                        } catch {
+                            parsedDays = parsedDays.split(",").map((s) => s.trim()).filter(Boolean);
+                        }
+                    }
+
+                    const fallbackDays = normScheduleType === "Twice a Week" ? ["Tu", "Sa"] : ["Tu"];
+                    const rawDaysList = Array.isArray(parsedDays) && parsedDays.length > 0
+                        ? parsedDays
+                        : fallbackDays;
+                    const maxDaysPerWeek = normScheduleType === "Twice a Week" ? 2 : 1;
+                    const uniqueDays = [...new Set(rawDaysList)].slice(0, maxDaysPerWeek);
+
+                    const numWeeks = Math.max(
+                        1,
+                        isSubscriptionOrder
+                            ? (parseInt(subscriptionWeeks, 10) || 12)
+                            : (parseInt(effValidityPeriod, 10) || 4),
+                    );
+
+                    const targetDates = [];
+                    uniqueDays.forEach((dayCode) => {
+                        const targetDay = DAY_MAP[dayCode] !== undefined ? DAY_MAP[dayCode] : 2;
+                        const firstDate = new Date(baseMinDate);
+                        while (firstDate.getDay() !== targetDay) {
+                            firstDate.setDate(firstDate.getDate() + 1);
+                        }
+                        for (let w = 0; w < numWeeks; w++) {
+                            const nextDate = new Date(firstDate);
+                            nextDate.setDate(firstDate.getDate() + w * 7);
+                            targetDates.push(nextDate);
+                        }
+                    });
+
+                    // Create ONLY the first order's processorders record; skip QR code if 1st schedule date != EPSD
+                    targetDates.sort((a, b) => a.getTime() - b.getTime());
+                    const allScheduleDateStrings = targetDates.map((d) => toDateStr(d));
+                    const totalOrderCount = targetDates.length;
+                    const firstScheduleDate = targetDates[0];
+                    const lastScheduleDate = targetDates[targetDates.length - 1];
+                    const remainingOrderCount = Math.max(0, totalOrderCount - 1);
+
+                    const clientIsPaid = serverVerifiedIsPaid;
+                    const rowCreditPaid =
+                        isSubscriptionOrder && subscriptionSinglePackagePrice !== null
+                            ? parseFloat(Math.min(effectiveCredit, processOrderBaseTotal).toFixed(2))
+                            : effectiveCredit;
+                    const rowMoneyPaid = clientIsPaid === 1
+                        ? Math.max(0, parseFloat((processOrderBaseTotal - rowCreditPaid).toFixed(2)))
+                        : 0;
+                    const rowAmount = clientIsPaid === 1 ? processOrderBaseTotal : 0;
+
+                    const firstIsConfirmed = shouldAutoConfirm(firstScheduleDate);
+                    const proc = await RetailOrderDao.createProcessOrderWithTransactionDao(connection, {
+                        orderId,
+                        paymentMethod: paymentMethod || "Card",
+                        isPaid: clientIsPaid,
+                        amount: rowAmount,
+                        creditPaid: rowCreditPaid,
+                        moneyPaid: rowMoneyPaid,
+                        status: "Ordered",
+                        sheduleDate: firstScheduleDate,
+                        isConfirmed: firstIsConfirmed,
+                        skipQrCode: !isDateOnEpsd(firstScheduleDate),
+                        ...firstOrderFinancials,
+                    });
+
+                    createdProcessOrders.push(proc);
+                    primaryProcessOrderId = proc.insertId;
+                    primaryInvNo = proc.invNo;
+                    primaryScheduledDate = firstScheduleDate;
+
+                    // ── 5d. Save order items for the 1st process order ───────
+                    await RetailOrderDao.saveOrderItemsWithTransactionDao(
+                        connection, orderId, proc.insertId, cartItems
+                    );
+
+                    // ── 5d-2. Insert 1 row into ordersubcriptions ─────────────
+                    const subUsedAllocated = isSubscriptionOrder
+                        ? (firstIsConfirmed === 1 && subscriptionSinglePackagePrice !== null
+                            ? Math.max(0, parseFloat((calculatedGrandTotal - subscriptionSinglePackagePrice).toFixed(2)))
+                            : calculatedGrandTotal)
+                        : null;
+
+                    await RetailOrderDao.createOrderSubscriptionWithTransactionDao(connection, {
+                        orderId,
+                        lastSheduleDate: lastScheduleDate,
+                        allSheduleDates: allScheduleDateStrings,
+                        allocatedAmount: isSubscriptionOrder ? calculatedGrandTotal : null,
+                        usedallocated: subUsedAllocated,
+                        packPrice:
+                            isSubscriptionOrder && subscriptionSinglePackagePrice !== null
+                                ? subscriptionSinglePackagePrice
+                                : null,
+                        ordCount: totalOrderCount,
+                        remainOrdCount: remainingOrderCount,
+                        grpStatus: "Active",
+                    });
                 } else {
                     // One Time: 1 process order row
                     let targetDate = parseScheduleDate(deliveryDate);
@@ -1036,6 +1292,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
                         status: "Ordered",
                         sheduleDate: targetDate,
                         isConfirmed: shouldAutoConfirm(targetDate), // <-- EPSD auto-confirm
+                        skipQrCode: !isDateOnEpsd(targetDate),
                         ...firstOrderFinancials,
                     });
                     createdProcessOrders.push(proc);
@@ -1070,10 +1327,12 @@ exports.createOrder = asyncHandler(async (req, res) => {
 
                     connection.release();
 
-                    // ── Clear cart (best-effort, after commit) ────────────
-                    RetailOrderDao.clearCartAfterOrderDao(effectiveCartId).catch((clearErr) => {
-                        console.error("❌ [createOrder] Cart clear failed (non-fatal):", clearErr);
-                    });
+                    // ── Clear cart (best-effort, after commit; skip for direct subscriptions) ──
+                    if (!isSubscriptionOrder && effectiveCartId) {
+                        RetailOrderDao.clearCartAfterOrderDao(effectiveCartId).catch((clearErr) => {
+                            console.error("❌ [createOrder] Cart clear failed (non-fatal):", clearErr);
+                        });
+                    }
 
                     // ── Refresh marketplaceusers.creditLimit (best-effort, after commit) ──
                     RetailOrderDao.recalculateAndPersistCreditLimitDao(userId).catch((limitErr) => {
@@ -1090,13 +1349,13 @@ exports.createOrder = asyncHandler(async (req, res) => {
                             );
 
                             // Package + isFinalizeImdt = 0 -> review/accept flow (no EPSD check)
-                            const isPackagePayToConfirmFlow = !Number(isFinalizeImdt) && hasPackages;
+                            const isPackagePayToConfirmFlow = !resolvedIsFinalizeImdt && hasPackages;
 
                             // A la carte only OR package with isFinalizeImdt = 1
-                            const isAlaCarteOrFinalizedPackage = !hasPackages || Number(isFinalizeImdt) === 1;
+                            const isAlaCarteOrFinalizedPackage = !hasPackages || resolvedIsFinalizeImdt === 1;
 
                             console.log(
-                                `[createOrder SMS] scheduled: ${scheduledDateStr}, earliest: ${earliestDateStr}, isType1: ${isType1}, isFinalizeImdt: ${isFinalizeImdt}, hasPackages: ${hasPackages}, packageFlow: ${isPackagePayToConfirmFlow}, alaCarteOrFinalized: ${isAlaCarteOrFinalizedPackage}, fullCredit: ${isFullyPaidByCredit}`
+                                `[createOrder SMS] scheduled: ${scheduledDateStr}, earliest: ${earliestDateStr}, isType1: ${isType1}, isFinalizeImdt: ${resolvedIsFinalizeImdt}, hasPackages: ${hasPackages}, packageFlow: ${isPackagePayToConfirmFlow}, alaCarteOrFinalized: ${isAlaCarteOrFinalizedPackage}, fullCredit: ${isFullyPaidByCredit}`
                             );
 
                             if (isPackagePayToConfirmFlow) {
@@ -1139,6 +1398,70 @@ exports.createOrder = asyncHandler(async (req, res) => {
                             console.error("❌ [createOrder] ShoutOUT SMS dispatch error (non-fatal):", smsErr.message);
                         }
                     })();
+
+                    // ── Giveaway Voucher Email Dispatch (best-effort, after commit) ──
+                    console.log(
+                        `🎁 [createOrder Giveaway] Check: orderId=${orderId}, isCoupon=${Boolean(isCoupon)}, ` +
+                        `couponId=${resolvedCouponId || "none"}, couponCode=${couponCode || "none"}, ` +
+                        `resolvedCategory=${resolvedCouponCategory || "none"}`
+                    );
+                    if (
+                        isCoupon &&
+                        String(resolvedCouponCategory || "").toLowerCase() === "vouchers"
+                    ) {
+                        (async () => {
+                            try {
+                                const availableVouchers = await RetailOrderDao.getAvailableGiveawayVouchersDao();
+                                console.log(
+                                    `🎁 [createOrder Giveaway] Available Giveaway vouchers (usedCount=0, isSended=0): ${Array.isArray(availableVouchers) ? availableVouchers.length : 0}`
+                                );
+                                if (!Array.isArray(availableVouchers) || availableVouchers.length === 0) {
+                                    return;
+                                }
+
+                                const profileRows = await customerDao.getCustomerProfileDao(userId);
+                                const customer = Array.isArray(profileRows) ? profileRows[0] : profileRows;
+                                const customerEmail = String(customer?.email || "").trim();
+                                if (!customerEmail) {
+                                    console.warn(`⚠️ [createOrder Giveaway] Skipping email for user ${userId}: no email on profile`);
+                                    return;
+                                }
+
+                                const customerName =
+                                    String(customer?.firstName || "").trim() ||
+                                    String(resolvedFullName || "").trim() ||
+                                    "Customer";
+
+                                const selectedVoucher =
+                                    availableVouchers[Math.floor(Math.random() * availableVouchers.length)];
+
+                                console.log(
+                                    `🎁 [createOrder Giveaway] Selected voucher ${selectedVoucher.code} (id=${selectedVoucher.id}) for ${customerEmail}`
+                                );
+
+                                const mailInfo = await giveawayVoucherEmailService.sendGiveawayVoucherEmail({
+                                    customerEmail,
+                                    customerName,
+                                    voucher: selectedVoucher,
+                                });
+
+                                const markRes = await RetailOrderDao.markGiveawayVoucherSentDao(selectedVoucher.id);
+                                console.log(
+                                    `✅ [createOrder Giveaway] Voucher ${selectedVoucher.code} (id=${selectedVoucher.id}) sent to ${customerEmail} ` +
+                                    `(messageId=${mailInfo?.messageId || "n/a"}) and marked isSended=1 (affectedRows=${markRes?.affectedRows ?? "?"})`
+                                );
+                            } catch (giveawayErr) {
+                                console.error(
+                                    "❌ [createOrder Giveaway] Dispatch error (non-fatal):",
+                                    giveawayErr
+                                );
+                            }
+                        })();
+                    } else {
+                        console.log(
+                            "ℹ️ [createOrder Giveaway] Skipped: order did not use a 'Vouchers' category coupon."
+                        );
+                    }
 
                     return safeRespond(201, {
                         status: true,
@@ -1326,6 +1649,39 @@ exports.getOrdersForSheduleDateEndpoint = asyncHandler(async (req, res) => {
         orders: result.orders,
     });
 });
+
+const sendSubscriptionDeliveryError = (res, err, fallbackMsg) => {
+    console.error("❌ [SubscriptionDelivery] Error:", err);
+    const statusCode = err?.statusCode || (err?.message === "Invalid orderId or sheduleDate" ? 400 : 500);
+    return res.status(statusCode).json({
+        status: false,
+        message: err?.message || fallbackMsg,
+    });
+};
+
+exports.getSubscriptionDeliveryConfirmation = async (req, res) => {
+    try {
+        const userId = req.user?.userId ?? req.user?.id;
+        const buyerType = req.user?.buyerType || "Retail";
+        const { orderId, sheduleDate } = req.params;
+        const data = await RetailOrderDao.getSubscriptionDeliveryConfirmationDao({
+            orderId,
+            sheduleDate,
+            userId,
+            buyerType,
+        });
+        if (!data) {
+            return res.status(404).json({ status: false, message: "Order not found" });
+        }
+        return res.status(200).json({ status: true, data });
+    } catch (err) {
+        return sendSubscriptionDeliveryError(
+            res,
+            err,
+            "Failed to load order confirmation",
+        );
+    }
+};
 
 /**
  * POST /api/order/pay-reminder-order
