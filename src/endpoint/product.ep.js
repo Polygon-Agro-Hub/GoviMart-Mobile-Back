@@ -40,10 +40,9 @@ exports.getAllProduct = async (req, res) => {
 };
 
 exports.getProductsByCategory = async (req, res) => {
-  const { category, search, buyerType, userType } = req.query;
+  const { category, search, buyerType, userType, includeDisabled } = req.query;
   const effectiveBuyerType = buyerType || userType || "Retail";
 
-  // Only require category if no search parameter is provided
   if (!category && (!search || search.trim() === "")) {
     return res.status(400).json({
       status: false,
@@ -56,6 +55,7 @@ exports.getProductsByCategory = async (req, res) => {
       category,
       search,
       effectiveBuyerType,
+      includeDisabled === "true",
     );
 
     if (products.length === 0) {
@@ -68,14 +68,14 @@ exports.getProductsByCategory = async (req, res) => {
       });
     }
 
-    res.status(200).json({
+    return res.status(200).json({
       status: true,
       message: "Products found.",
-      products: products,
+      products,
     });
   } catch (err) {
     console.error("❌ Error fetching products by category:", err);
-    res.status(500).json({
+    return res.status(500).json({
       status: false,
       error: "An error occurred while fetching products.",
     });
@@ -110,6 +110,10 @@ exports.getPackageDetails = async (req, res) => {
       packageInfo: packageInfo || null,
       packageType: packageInfo?.packageType || null,
       endDate: packageInfo?.endDate || null,
+      packageFee: Number(packageInfo?.packageFee) || 0,
+      quarterlyPrice: Number(packageInfo?.quarterlyPrice) || 0,
+      halfYearPrice: Number(packageInfo?.halfYearPrice) || 0,
+      annualPrice: Number(packageInfo?.annualPrice) || 0,
     });
   } catch (err) {
     console.error("❌ Error during get product:", err);

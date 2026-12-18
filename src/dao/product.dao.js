@@ -1,7 +1,14 @@
 const db = require("../startup/database");
 
-exports.getProductsByCategoryDao = (category, search, buyerType = "Retail") => {
+exports.getProductsByCategoryDao = (
+  category,
+  search,
+  buyerType = "Retail",
+  includeDisabled = false,
+) => {
   return new Promise((resolve, reject) => {
+    const hasSearch = Boolean(search && search.trim() !== "");
+
     let sql = `
       SELECT 
         m.id,
@@ -18,6 +25,7 @@ exports.getProductsByCategoryDao = (category, search, buyerType = "Retail") => {
         m.maxQuantity,
         m.displayType,
         m.tags,
+        IF(m.isEnable = 1, 1, 0) AS isEnable,
         v.varietyNameEnglish,
         v.varietyNameSinhala,
         v.varietyNameTamil,
@@ -31,37 +39,27 @@ exports.getProductsByCategoryDao = (category, search, buyerType = "Retail") => {
       JOIN plant_care.cropvariety v ON m.varietyId = v.id
       JOIN plant_care.cropgroup c ON v.cropGroupId = c.id
       WHERE LOWER(m.category) = LOWER(?)
-        AND m.isEnable = 1
     `;
 
     const params = [buyerType || "Retail"];
 
-    if (category && (!search || search.trim() === "")) {
-      let categoryCondition = "";
-
-      if (category === "Vegetables") {
-        categoryCondition = ` AND c.category IN (?, ?)`;
-        params.push("Vegetables", "Mushrooms");
-      } else if (category === "Cereals") {
-        categoryCondition = ` AND c.category IN (?, ?, ?, ?)`;
-        params.push("Cereals", "Legumes", "Pulses", "Grain");
-      } else if (category === "Spices") {
-        categoryCondition = ` AND c.category = ?`;
-        params.push("Spices");
-      } else if (category === "Fruits" || category === "Fruit") {
-        categoryCondition = ` AND c.category = ?`;
-        params.push("Fruit");
-      } else {
-        // For any other category, use exact match
-        categoryCondition = ` AND c.category = ?`;
-        params.push(category);
-      }
-
-      sql += categoryCondition;
+    if (!includeDisabled) {
+      sql += ` AND m.isEnable = 1`;
     }
 
-    // Add search condition if search is provided
-    if (search && search.trim() !== "") {
+    if (category && !hasSearch) {
+      const categoryMap = {
+        Vegetables: ["Vegetables", "Mushrooms"],
+        Cereals: ["Cereals", "Legumes", "Pulses", "Grain"],
+        Fruits: ["Fruit"],
+        Fruit: ["Fruit"],
+      };
+      const categories = categoryMap[category] || [category];
+      sql += ` AND c.category IN (${categories.map(() => "?").join(", ")})`;
+      params.push(...categories);
+    }
+
+    if (hasSearch) {
       sql += ` AND (m.displayName LIKE ? OR m.tags LIKE ?)`;
       const searchParam = `%${search.trim()}%`;
       params.push(searchParam, searchParam);
@@ -70,46 +68,28 @@ exports.getProductsByCategoryDao = (category, search, buyerType = "Retail") => {
     sql += ` ORDER BY m.displayName ASC`;
 
     db.collectionofficer.query(sql, params, (err, results) => {
-      if (err) {
-        reject(err);
-      } else {
-        // Format the results to handle discount price formatting and calculate discount percentage
-        const formattedResults = results.map((item) => {
-          // Calculate discount percentage using numeric float parsing (avoiding string comparison)
-          let discountPercentage = null;
-          const normalPrice = parseFloat(item.normalPrice);
-          const discountedPrice = parseFloat(item.discountedPrice);
+      if (err) return reject(err);
 
-          if (
-            !isNaN(normalPrice) &&
-            !isNaN(discountedPrice) &&
-            normalPrice > 0 &&
-            discountedPrice > 0 &&
-            normalPrice > discountedPrice
-          ) {
-            const discount =
-              ((normalPrice - discountedPrice) / normalPrice) * 100;
-            // Format percentage: if whole number, show as integer; if decimal, show with decimals
-            discountPercentage =
-              discount % 1 === 0
-                ? Math.round(discount)
-                : Math.round(discount * 100) / 100;
-          }
+      const formattedResults = results.map((item) => {
+        const normalPrice = parseFloat(item.normalPrice);
+        const discountedPrice = parseFloat(item.discountedPrice);
+        let discountPercentage = null;
 
-          const parsedDiscounted = parseFloat(item.discountedPrice);
-          return {
-            ...item,
-            discountedPrice:
-              !isNaN(parsedDiscounted)
-                ? parsedDiscounted % 1 === 0
-                  ? parseInt(parsedDiscounted, 10)
-                  : parsedDiscounted
-                : item.discountedPrice,
-            discount: discountPercentage,
-          };
-        });
-        resolve(formattedResults);
-      }
+        if (normalPrice > 0 && discountedPrice > 0 && normalPrice > discountedPrice) {
+          const discount = ((normalPrice - discountedPrice) / normalPrice) * 100;
+          discountPercentage = Math.round(discount * 100) / 100;
+        }
+
+        return {
+          ...item,
+          discountedPrice: !isNaN(discountedPrice)
+            ? discountedPrice
+            : item.discountedPrice,
+          discount: discountPercentage,
+        };
+      });
+
+      resolve(formattedResults);
     });
   });
 };
@@ -134,7 +114,10 @@ exports.getProductsByCategoryDaoWholesale = (category, search) => {
 exports.getAllProductDao = (search) => {
   return new Promise((resolve, reject) => {
     let sql = `
-        SELECT mp.id, mp.displayName, mp.image, (mp.productPrice + mp.packingFee + mp.serviceFee) AS subTotal,
+        SELECT mp.id, mp.displayName, mp.image, COALESCE(mp.packageFee, 0) AS subTotal,
+               COALESCE(mp.quarterlyPrice, 0) AS quarterlyPrice,
+               COALESCE(mp.halfYearPrice, 0) AS halfYearPrice,
+               COALESCE(mp.annualPrice, 0) AS annualPrice,
                mp.packageType, DATE_FORMAT(mp.endDate, '%Y-%m-%d') AS endDate
         FROM marketplacepackages mp
         LEFT JOIN definepackage dp ON mp.id = dp.packageId
@@ -150,7 +133,7 @@ exports.getAllProductDao = (search) => {
     }
 
     sql += ` 
-    GROUP BY mp.id, mp.displayName, mp.image, mp.packageType, mp.endDate
+    GROUP BY mp.id, mp.displayName, mp.image, mp.packageFee, mp.quarterlyPrice, mp.halfYearPrice, mp.annualPrice, mp.packageType, mp.endDate
     ORDER BY mp.displayName ASC`;
 
     db.collectionofficer.query(sql, params, (err, results) => {
@@ -248,6 +231,10 @@ exports.getPackageDetailsByIdDao = (packageId) => {
         packageType,
         DATE_FORMAT(startDate, '%Y-%m-%d') AS startDate,
         DATE_FORMAT(endDate, '%Y-%m-%d') AS endDate,
+        COALESCE(packageFee, 0) AS packageFee,
+        COALESCE(quarterlyPrice, 0) AS quarterlyPrice,
+        COALESCE(halfYearPrice, 0) AS halfYearPrice,
+        COALESCE(annualPrice, 0) AS annualPrice,
         (productPrice + packingFee + serviceFee) AS subTotal
       FROM marketplacepackages
       WHERE id = ?
@@ -338,7 +325,6 @@ exports.getEnabledItemsByProductTypeDao = (productTypeId, buyerType = "Retail") 
         m.displayName
       FROM marketplaceitems m
       WHERE m.productTypeId = ?
-        AND m.isEnable = 1
         AND LOWER(m.category) = LOWER(?)
       ORDER BY m.displayName ASC
     `;

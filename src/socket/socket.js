@@ -185,7 +185,7 @@ const startDbChangeWatcher = (pollIntervalMs = 45000) => {
   const checkQuery = `
     SELECT 
       (SELECT COALESCE(BIT_XOR(CRC32(CONCAT_WS(':', id, isEnable, displayName, category, normalPrice, discountedPrice))), 0) FROM marketplaceitems) as itemHash,
-      (SELECT COALESCE(BIT_XOR(CRC32(CONCAT_WS(':', id, displayName, status, isValid, productPrice, packingFee, serviceFee))), 0) FROM marketplacepackages) as pkgHash,
+      (SELECT COALESCE(BIT_XOR(CRC32(CONCAT_WS(':', id, displayName, status, isValid, packageFee, productPrice, packingFee, serviceFee))), 0) FROM marketplacepackages) as pkgHash,
       (SELECT COALESCE(BIT_XOR(CRC32(CONCAT_WS(':', id, packageId, qty, productTypeId))), 0) FROM packagedetails) as pkgDetailHash
   `;
 

@@ -7,13 +7,24 @@ exports.couponValidationSchema = Joi.object({
     packageTotal: Joi.number().min(0).optional(),
     hasPackages: Joi.boolean().optional(),
     cartId: Joi.number().integer().positive().optional(),
+    isSubscription: Joi.boolean().optional(),
+    subscriptionPackageId: Joi.number().integer().positive().optional(),
 });
 
 // ─── Order Creation Validation ────────────────────────────────────────────────
 exports.createOrderSchema = Joi.object({
     cartId: Joi.number().integer().allow(0, null).optional(),
+    isSubscription: Joi.boolean().optional(),
+    subscriptionPackageId: Joi.number().integer().positive().optional(),
+    subscriptionPlan: Joi.object({
+        id: Joi.string().valid('12m', '6m', '3m').required(),
+        title: Joi.string().optional(),
+        pricePerWeek: Joi.number().min(0).optional(),
+        weeks: Joi.number().integer().positive().optional(),
+        freeDelivery: Joi.boolean().optional(),
+    }).unknown(true).optional(),
     paymentMethod: Joi.string().valid('cash', 'card', 'Cash', 'Card', 'payhere', 'PayHere', 'credit', 'Credit').required(),
-    grandTotal: Joi.number().positive().required(),
+    grandTotal: Joi.number().min(0).required(),
     discountAmount: Joi.number().min(0).default(0),
     deliveryCharge: Joi.number().min(0).default(0),
     creditPaid: Joi.number().min(0).default(0),
