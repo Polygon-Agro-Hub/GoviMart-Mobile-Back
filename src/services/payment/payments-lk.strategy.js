@@ -60,9 +60,11 @@ class PaymentsLkStrategy extends PaymentStrategy {
     const prefix =
       paymentType === "clear_balance"
         ? "CB"
-        : paymentType === "save_card"
-          ? "SC"
-          : "ORD";
+        : paymentType === "recharge_wallet"
+          ? "WLT"
+          : paymentType === "save_card"
+            ? "SC"
+            : "ORD";
     const nonce = Math.random().toString(36).substring(2, 7);
     const orderId =
       clientOrderId || `${prefix}_${userId}_${Date.now()}_${nonce}`;
@@ -79,9 +81,11 @@ class PaymentsLkStrategy extends PaymentStrategy {
       itemsDescription ||
       (paymentType === "clear_balance"
         ? `Clear Credit Balance (User #${userId})`
-        : paymentType === "save_card"
-          ? `Link Payment Card (User #${userId})`
-          : `Polygon Order #${orderId}`);
+        : paymentType === "recharge_wallet"
+          ? `Recharge Polygon Wallet (User #${userId})`
+          : paymentType === "save_card"
+            ? `Link Payment Card (User #${userId})`
+            : `Polygon Order #${orderId}`);
 
     // Format phone to valid Sri Lankan mobile number (e.g. 07XXXXXXXX) only if provided
     let validPhone;
@@ -522,13 +526,20 @@ class PaymentsLkStrategy extends PaymentStrategy {
     }
 
     const amountCents = Math.round(Number(amount) * 100);
-    const prefix = paymentType === "clear_balance" ? "CB" : "ORD";
+    const prefix =
+      paymentType === "clear_balance"
+        ? "CB"
+        : paymentType === "recharge_wallet"
+          ? "WLT"
+          : "ORD";
     const orderId = clientOrderId || `${prefix}_${userId}_${Date.now()}`;
     const description =
       itemsDescription ||
       (paymentType === "clear_balance"
         ? `Clear Balance #${userId}`
-        : `Order #${orderId}`);
+        : paymentType === "recharge_wallet"
+          ? `Recharge Polygon Wallet #${userId}`
+          : `Order #${orderId}`);
     const idempotencyKey = `charge-${orderId}-${Date.now()}`;
 
     try {
@@ -590,12 +601,21 @@ class PaymentsLkStrategy extends PaymentStrategy {
     let paymentType = metadata.paymentType || "order";
     if (reference.startsWith("CB_")) {
       paymentType = "clear_balance";
+    } else if (reference.startsWith("WLT_") || reference.startsWith("CREDIT_")) {
+      paymentType = "recharge_wallet";
     } else if (reference.startsWith("SC_")) {
       paymentType = "save_card";
     }
 
     let userId = metadata.userId ? Number(metadata.userId) : null;
-    if (!userId && (reference.startsWith("SC_") || reference.startsWith("CB_") || reference.startsWith("ORD_"))) {
+    if (
+      !userId &&
+      (reference.startsWith("SC_") ||
+        reference.startsWith("CB_") ||
+        reference.startsWith("WLT_") ||
+        reference.startsWith("CREDIT_") ||
+        reference.startsWith("ORD_"))
+    ) {
       const parts = reference.split("_");
       if (parts.length >= 2 && !isNaN(parts[1])) {
         userId = Number(parts[1]);

@@ -47,7 +47,12 @@ class PayHereStrategy extends PaymentStrategy {
       throw new Error("A valid positive payment amount is required");
     }
 
-    const prefix = paymentType === "clear_balance" ? "CB" : "ORD";
+    const prefix =
+      paymentType === "clear_balance"
+        ? "CB"
+        : paymentType === "recharge_wallet"
+          ? "WLT"
+          : "ORD";
     const orderId =
       clientOrderId || `${prefix}_${userId}_${Date.now()}`;
 
@@ -79,7 +84,9 @@ class PayHereStrategy extends PaymentStrategy {
         itemsDescription ||
         (paymentType === "clear_balance"
           ? "Clear Credit Balance"
-          : "Polygon Order"),
+          : paymentType === "recharge_wallet"
+            ? "Recharge Polygon Wallet"
+            : "Polygon Order"),
       currency: currency,
       amount: formattedAmount,
       first_name: customer.firstName || "Customer",

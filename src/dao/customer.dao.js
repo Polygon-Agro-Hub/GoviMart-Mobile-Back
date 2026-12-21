@@ -824,32 +824,286 @@ exports.updateUserPhoneDao = async (userId, phoneCode, phoneNumber) => {
   return result;
 };
 
-// Update user credit balance (clear negative balance or adjust)
-exports.updateCreditBalanceDao = async (userId, creditBalance) => {
-  // Settle negative credit balance cleanly to 0.00 without overshooting into positive credit on duplicate calls
-  const query = `
-    UPDATE marketplaceusers
-    SET creditBalance = CASE 
-      WHEN creditBalance < 0 THEN LEAST(0.00, creditBalance + ?)
-      ELSE creditBalance 
-    END
-    WHERE id = ?
-  `;
-  const [result] = await db.collectionofficer.promise().query(query, [creditBalance, userId]);
-  if (result.affectedRows === 0) {
-    throw new Error("User not found");
+const toCents = (value) => Math.round((Number(value) || 0) * 100);
+const fromCents = (cents) => Number((cents / 100).toFixed(2));
+const truncateStr = (value, maxLen) => {
+  if (value === undefined || value === null || value === "") return null;
+  const s = String(value);
+  return s.length > maxLen ? s.slice(0, maxLen) : s;
+};
+const withSuffix = (base, suffix, maxLen) => {
+  if (!base) return null;
+  const s = String(base);
+  if (s.length + suffix.length <= maxLen) return `${s}${suffix}`;
+  return `${s.slice(0, maxLen - suffix.length)}${suffix}`;
+};
+
+/**
+ * Pure helper to split a wallet credit/recharge transfer into wallettransaction rows.
+ * Rules:
+ *  - currentBalance < 0 and amount <= |currentBalance| -> 1 row: CLEAR_NEGATIVE
+ *  - currentBalance < 0 and amount > |currentBalance|  -> 2 rows: CLEAR_NEGATIVE (to 0) + RECHARGE_BALANCE (remainder)
+ *  - currentBalance >= 0                               -> 1 row: RECHARGE_BALANCE
+ */
+exports.computeWalletTransactionSplits = (currentBalance, transferAmount) => {
+  const balanceBeforeCents = toCents(currentBalance);
+  const amountCents = toCents(transferAmount);
+
+  if (!Number.isFinite(amountCents) || amountCents <= 0) {
+    throw new Error("Transfer amount must be greater than zero");
   }
 
-  const [rows] = await db.collectionofficer.promise().query(
-    "SELECT creditBalance FROM marketplaceusers WHERE id = ?",
-    [userId]
-  );
+  const rows = [];
+  if (balanceBeforeCents < 0) {
+    const dueCents = Math.abs(balanceBeforeCents);
+    if (amountCents <= dueCents) {
+      rows.push({
+        type: "CLEAR_NEGATIVE",
+        amount: fromCents(amountCents),
+        balanceBefore: fromCents(balanceBeforeCents),
+        balanceAfter: fromCents(balanceBeforeCents + amountCents),
+      });
+    } else {
+      const rechargeCents = amountCents - dueCents;
+      rows.push({
+        type: "CLEAR_NEGATIVE",
+        amount: fromCents(dueCents),
+        balanceBefore: fromCents(balanceBeforeCents),
+        balanceAfter: 0,
+      });
+      rows.push({
+        type: "RECHARGE_BALANCE",
+        amount: fromCents(rechargeCents),
+        balanceBefore: 0,
+        balanceAfter: fromCents(rechargeCents),
+      });
+    }
+  } else {
+    rows.push({
+      type: "RECHARGE_BALANCE",
+      amount: fromCents(amountCents),
+      balanceBefore: fromCents(balanceBeforeCents),
+      balanceAfter: fromCents(balanceBeforeCents + amountCents),
+    });
+  }
 
+  const finalBalanceAfter = rows[rows.length - 1].balanceAfter;
   return {
-    userId,
-    creditBalance: parseFloat(rows[0]?.creditBalance || 0),
-    affectedRows: result.affectedRows,
+    balanceBefore: fromCents(balanceBeforeCents),
+    balanceAfter: finalBalanceAfter,
+    rows,
   };
+};
+
+// Record a PENDING wallet transaction when a hosted checkout session is initiated
+exports.createPendingWalletTransactionDao = async ({
+  userId,
+  reference,
+  checkoutId = null,
+  amount,
+}) => {
+  const [[userRow]] = await db.collectionofficer
+    .promise()
+    .query("SELECT creditBalance FROM marketplaceusers WHERE id = ?", [userId]);
+  const currentBalance = Number(userRow?.creditBalance || 0);
+  const initialType = currentBalance < 0 ? "CLEAR_NEGATIVE" : "RECHARGE_BALANCE";
+
+  await db.collectionofficer.promise().query(
+    `INSERT INTO wallettransaction (userId, reference, checkoutId, type, status, amount)
+     VALUES (?, ?, ?, ?, 'PENDING', ?)`,
+    [
+      userId,
+      truncateStr(reference, 100),
+      truncateStr(checkoutId, 100),
+      initialType,
+      fromCents(toCents(amount)),
+    ]
+  );
+};
+
+// Update user credit balance and record wallettransaction row(s) atomically
+exports.updateCreditBalanceDao = async (userId, transferAmount, meta = {}) => {
+  const numericAmount = parseFloat(transferAmount);
+  if (isNaN(numericAmount) || numericAmount <= 0) {
+    throw new Error("Valid positive amount is required");
+  }
+
+  const baseRef = truncateStr(meta.reference, 100);
+  const baseTxId = truncateStr(meta.transactionId, 64);
+  const checkoutId = truncateStr(meta.checkoutId, 100);
+
+  const connection = await db.collectionofficer.promise().getConnection();
+  try {
+    await connection.beginTransaction();
+
+    // 1. Lock user row to prevent race conditions and read authoritative creditBalance
+    const [userRows] = await connection.query(
+      "SELECT creditBalance FROM marketplaceusers WHERE id = ? FOR UPDATE",
+      [userId]
+    );
+    if (!userRows || userRows.length === 0) {
+      throw new Error("User not found");
+    }
+
+    const currentBalance = parseFloat(userRows[0].creditBalance || 0);
+
+    // 2. Database-level idempotency check (prevents double crediting across webhook & syncCheckout)
+    const idempotencyConditions = [];
+    const idempotencyParams = [];
+    if (baseRef) {
+      const refRecharge = withSuffix(baseRef, "_RECHARGE", 100);
+      idempotencyConditions.push("reference IN (?, ?)");
+      idempotencyParams.push(baseRef, refRecharge);
+    }
+    if (baseTxId) {
+      const txRecharge = withSuffix(baseTxId, "_RECHARGE", 64);
+      idempotencyConditions.push("transactionId IN (?, ?)");
+      idempotencyParams.push(baseTxId, txRecharge);
+    }
+    if (checkoutId) {
+      idempotencyConditions.push("checkoutId = ?");
+      idempotencyParams.push(checkoutId);
+    }
+
+    if (idempotencyConditions.length > 0) {
+      const [existingSucceeded] = await connection.query(
+        `SELECT id, type, amount, balanceBefore, balanceAfter
+         FROM wallettransaction
+         WHERE status = 'SUCCEEDED' AND (${idempotencyConditions.join(" OR ")})
+         ORDER BY id ASC`,
+        idempotencyParams
+      );
+      if (existingSucceeded.length > 0) {
+        await connection.commit();
+        return {
+          userId,
+          creditBalance: currentBalance,
+          balanceBefore: currentBalance,
+          balanceAfter: currentBalance,
+          transactions: existingSucceeded.map((r) => ({
+            id: r.id,
+            type: r.type,
+            amount: parseFloat(r.amount),
+            balanceBefore: parseFloat(r.balanceBefore),
+            balanceAfter: parseFloat(r.balanceAfter),
+          })),
+          duplicate: true,
+          affectedRows: 0,
+        };
+      }
+    }
+
+    // 3. Calculate CLEAR_NEGATIVE / RECHARGE_BALANCE split rows
+    const { balanceBefore, balanceAfter, rows } =
+      exports.computeWalletTransactionSplits(currentBalance, numericAmount);
+
+    // marketplaceusers.creditBalance is decimal(8,2) -> max 999999.99
+    if (balanceAfter > 999999.99) {
+      throw new Error("Wallet balance limit exceeded (maximum Rs. 999,999.99)");
+    }
+
+    // 4. Find an existing PENDING row for this checkout/reference to update in-place
+    let pendingRow = null;
+    if (baseRef || checkoutId) {
+      const pendingConditions = [];
+      const pendingParams = [];
+      if (baseRef) {
+        pendingConditions.push("reference = ?");
+        pendingParams.push(baseRef);
+      }
+      if (checkoutId) {
+        pendingConditions.push("checkoutId = ?");
+        pendingParams.push(checkoutId);
+      }
+      const [pendingRows] = await connection.query(
+        `SELECT id FROM wallettransaction
+         WHERE userId = ? AND status = 'PENDING' AND (${pendingConditions.join(" OR ")})
+         ORDER BY id DESC
+         LIMIT 1
+         FOR UPDATE`,
+        [userId, ...pendingParams]
+      );
+      if (pendingRows.length > 0) {
+        pendingRow = pendingRows[0];
+      }
+    }
+
+    // 5. Persist wallettransaction row(s)
+    const savedTransactions = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const rowRef = i === 0 ? baseRef : withSuffix(baseRef, "_RECHARGE", 100);
+      const rowTxId = i === 0 ? baseTxId : withSuffix(baseTxId, "_RECHARGE", 64);
+
+      if (i === 0 && pendingRow) {
+        await connection.query(
+          `UPDATE wallettransaction
+           SET type = ?,
+               status = 'SUCCEEDED',
+               transactionId = COALESCE(?, transactionId),
+               checkoutId = COALESCE(?, checkoutId),
+               amount = ?,
+               balanceBefore = ?,
+               balanceAfter = ?,
+               updatedAt = NOW()
+           WHERE id = ?`,
+          [
+            row.type,
+            rowTxId,
+            checkoutId,
+            row.amount,
+            row.balanceBefore,
+            row.balanceAfter,
+            pendingRow.id,
+          ]
+        );
+        savedTransactions.push({ id: pendingRow.id, ...row });
+      } else {
+        const [insertRes] = await connection.query(
+          `INSERT INTO wallettransaction
+             (userId, reference, checkoutId, type, status, transactionId, amount, balanceBefore, balanceAfter, updatedAt)
+           VALUES (?, ?, ?, ?, 'SUCCEEDED', ?, ?, ?, ?, NOW())`,
+          [
+            userId,
+            rowRef,
+            checkoutId,
+            row.type,
+            rowTxId,
+            row.amount,
+            row.balanceBefore,
+            row.balanceAfter,
+          ]
+        );
+        savedTransactions.push({ id: insertRes.insertId, ...row });
+      }
+    }
+
+    // 6. Keep marketplaceusers.creditBalance equal to the final wallettransaction.balanceAfter
+    const [updateResult] = await connection.query(
+      "UPDATE marketplaceusers SET creditBalance = ? WHERE id = ?",
+      [balanceAfter, userId]
+    );
+    if (updateResult.affectedRows === 0) {
+      throw new Error("User not found");
+    }
+
+    await connection.commit();
+
+    return {
+      userId,
+      creditBalance: balanceAfter,
+      balanceBefore,
+      balanceAfter,
+      transactions: savedTransactions,
+      duplicate: false,
+      affectedRows: updateResult.affectedRows,
+    };
+  } catch (err) {
+    await connection.rollback();
+    throw err;
+  } finally {
+    connection.release();
+  }
 };
 
 // Update user profile image URL
