@@ -1110,7 +1110,7 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
     expect(out.confirmDate).toBeNull();
   });
 
-  test("cancelSubscriptionDao updates ordersubcriptions grpStatus to Cancelled and sets cancelFee = 2000 inside transaction", async () => {
+  test("cancelSubscriptionDao updates ordersubcriptions grpStatus/cancelFee, updates marketplaceusers.creditBalance, and inserts subcriptiontransaction inside transaction", async () => {
     const queries = [];
     const mockConn = {
       beginTransaction: jest.fn().mockResolvedValue(undefined),
@@ -1121,7 +1121,7 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
         const clean = sql.replace(/\s+/g, " ").trim();
         queries.push({ sql: clean, params });
         if (clean.includes("FROM orders o JOIN ordersubcriptions os")) {
-          return [[{ orderId: 900, grpStatus: "Active" }]];
+          return [[{ orderId: 900, grpStatus: "Active", usedallocated: "5000.00" }]];
         }
         return [{ affectedRows: 1 }];
       }),
@@ -1136,6 +1136,9 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
       status: "Cancelled",
       grpStatus: "Cancelled",
       cancelFee: 2000,
+      usedAllocated: 5000,
+      amount: 3000,
+      refundAmount: 3000,
     });
     expect(mockConn.commit).toHaveBeenCalledTimes(1);
     expect(mockConn.rollback).not.toHaveBeenCalled();
@@ -1143,6 +1146,55 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
     const upd = queries.find((q) => q.sql.startsWith("UPDATE ordersubcriptions"));
     expect(upd).toBeTruthy();
     expect(upd.params).toEqual(["Cancelled", 2000, 900]);
+
+    const userUpd = queries.find((q) => q.sql.startsWith("UPDATE marketplaceusers"));
+    expect(userUpd).toBeTruthy();
+    expect(userUpd.sql).toContain("creditBalance = COALESCE(creditBalance, 0) + ?");
+    expect(userUpd.params).toEqual([3000, 33]);
+
+    const txIns = queries.find((q) => q.sql.startsWith("INSERT INTO subcriptiontransaction"));
+    expect(txIns).toBeTruthy();
+    expect(txIns.params).toEqual([
+      900,
+      "The total amount for the returned, paused and cancelled orders.",
+      3000,
+    ]);
+  });
+
+  test("cancelSubscriptionDao handles usedallocated < cancelFee with exact negative difference", async () => {
+    const queries = [];
+    const mockConn = {
+      beginTransaction: jest.fn().mockResolvedValue(undefined),
+      commit: jest.fn().mockResolvedValue(undefined),
+      rollback: jest.fn().mockResolvedValue(undefined),
+      release: jest.fn(),
+      query: jest.fn(async (sql, params) => {
+        const clean = sql.replace(/\s+/g, " ").trim();
+        queries.push({ sql: clean, params });
+        if (clean.includes("FROM orders o JOIN ordersubcriptions os")) {
+          return [[{ orderId: 902, grpStatus: "Active", usedallocated: "500.00" }]];
+        }
+        return [{ affectedRows: 1 }];
+      }),
+    };
+    db.collectionofficer.promise = jest.fn(() => ({
+      getConnection: jest.fn(async () => mockConn),
+    }));
+
+    const out = await orderDao.cancelSubscriptionDao(902, 33);
+    expect(out.usedAllocated).toBe(500);
+    expect(out.amount).toBe(-1500);
+    expect(out.refundAmount).toBe(-1500);
+
+    const userUpd = queries.find((q) => q.sql.startsWith("UPDATE marketplaceusers"));
+    expect(userUpd.params).toEqual([-1500, 33]);
+
+    const txIns = queries.find((q) => q.sql.startsWith("INSERT INTO subcriptiontransaction"));
+    expect(txIns.params).toEqual([
+      902,
+      "The total amount for the returned, paused and cancelled orders.",
+      -1500,
+    ]);
   });
 
   test("cancelSubscriptionDao rejects already Cancelled or Finished subscription with 409 and rolls back", async () => {
