@@ -3404,6 +3404,7 @@ const runInTransaction = async (work) => {
  *  1. Update ordersubcriptions.grpStatus = 'Cancelled' and cancelFee = 2000
  *  2. Calculate (usedallocated - cancelFee) and add it to marketplaceusers.creditBalance
  *  3. Insert a record in subcriptiontransaction with mainOrderId, note, and amount
+ *  4. At last, set ordersubcriptions.usedallocated = 0
  */
 exports.cancelSubscriptionDao = async (orderId, userId, cancelFee = SUBSCRIPTION_CANCEL_FEE) => {
     const id = Number(orderId);
@@ -3470,6 +3471,13 @@ exports.cancelSubscriptionDao = async (orderId, userId, cancelFee = SUBSCRIPTION
             `INSERT INTO subcriptiontransaction (mainOrderId, note, amount)
              VALUES (?, ?, ?)`,
             [id, SUBSCRIPTION_CANCEL_TRANSACTION_NOTE, refundAmount],
+        );
+
+        await connection.query(
+            `UPDATE ordersubcriptions
+             SET usedallocated = 0
+             WHERE orderId = ?`,
+            [id],
         );
 
         await connection.commit();
