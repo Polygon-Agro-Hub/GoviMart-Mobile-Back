@@ -258,6 +258,8 @@ const PAUSE_MAX_DATES = 4; // max delivery dates that can be paused
 const PAUSE_MIN_LEAD_DAYS = 3; // a date must be MORE than today + 3 days away
 const SUBSCRIPTION_CANCEL_FEE = 2000;
 const SUBSCRIPTION_CANCELLED_STATUS = "Cancelled";
+const SUBSCRIPTION_CANCEL_TRANSACTION_NOTE =
+    "The total amount for the returned, paused and cancelled orders.";
 const COLOMBO_TZ = "Asia/Colombo";
 
 // "2026-12-16" stays as is; ISO timestamps / Dates are converted to the Colombo calendar day
@@ -577,75 +579,6 @@ exports.pauseOrdersDao = async (orderId, userId, pauseDates) => {
 
         await connection.commit();
         return { orderId: String(id), status: "Paused", pausedDates: uniqueRequested };
-    } catch (err) {
-        try {
-            await connection.rollback();
-        } catch (_) {
-            /* ignore rollback errors */
-        }
-        throw err;
-    } finally {
-        connection.release();
-    }
-};
-
-/**
- * Cancel a subscription by updating ordersubcriptions.grpStatus = 'Cancelled' and cancelFee = 2000
- * within a single transaction.
- */
-exports.cancelSubscriptionDao = async (orderId, userId, cancelFee = SUBSCRIPTION_CANCEL_FEE) => {
-    const id = Number(orderId);
-    if (!Number.isInteger(id) || id <= 0 || !userId) {
-        throw httpError(400, "Invalid orderId or userId");
-    }
-
-    const parsedFee = Number(cancelFee);
-    if (!Number.isFinite(parsedFee) || parsedFee < 0) {
-        throw httpError(400, "Invalid cancel fee");
-    }
-
-    const connection = await db.collectionofficer.promise().getConnection();
-    try {
-        await connection.beginTransaction();
-
-        const [rows] = await connection.query(
-            `SELECT o.id AS orderId, os.grpStatus AS grpStatus
-             FROM orders o
-             JOIN ordersubcriptions os ON os.orderId = o.id
-             WHERE o.id = ? AND o.userId = ?
-             LIMIT 1
-             FOR UPDATE`,
-            [id, userId],
-        );
-        if (!rows || rows.length === 0) {
-            throw httpError(404, "Subscription order not found");
-        }
-
-        const currentStatus = String(rows[0].grpStatus || "Active").trim();
-        const currentLower = currentStatus.toLowerCase();
-        if (
-            currentLower === "cancelled" ||
-            currentLower === "canceled" ||
-            currentLower === "cancel" ||
-            currentLower === "finished"
-        ) {
-            throw httpError(409, `This subscription is already ${currentStatus}`);
-        }
-
-        await connection.query(
-            `UPDATE ordersubcriptions
-             SET grpStatus = ?, cancelFee = ?
-             WHERE orderId = ?`,
-            [SUBSCRIPTION_CANCELLED_STATUS, parsedFee, id],
-        );
-
-        await connection.commit();
-        return {
-            orderId: String(id),
-            status: SUBSCRIPTION_CANCELLED_STATUS,
-            grpStatus: SUBSCRIPTION_CANCELLED_STATUS,
-            cancelFee: parsedFee,
-        };
     } catch (err) {
         try {
             await connection.rollback();
@@ -3467,8 +3400,10 @@ const runInTransaction = async (work) => {
 };
 
 /**
- * Cancel a subscription by updating ordersubcriptions.grpStatus = 'Cancelled' and cancelFee = 2000
- * within a single transaction.
+ * Cancel a subscription within a single transaction:
+ *  1. Update ordersubcriptions.grpStatus = 'Cancelled' and cancelFee = 2000
+ *  2. Calculate (usedallocated - cancelFee) and add it to marketplaceusers.creditBalance
+ *  3. Insert a record in subcriptiontransaction with mainOrderId, note, and amount
  */
 exports.cancelSubscriptionDao = async (orderId, userId, cancelFee = SUBSCRIPTION_CANCEL_FEE) => {
     const id = Number(orderId);
@@ -3486,7 +3421,7 @@ exports.cancelSubscriptionDao = async (orderId, userId, cancelFee = SUBSCRIPTION
         await connection.beginTransaction();
 
         const [rows] = await connection.query(
-            `SELECT o.id AS orderId, os.grpStatus AS grpStatus
+            `SELECT o.id AS orderId, os.grpStatus AS grpStatus, os.usedallocated AS usedallocated
              FROM orders o
              JOIN ordersubcriptions os ON os.orderId = o.id
              WHERE o.id = ? AND o.userId = ?
@@ -3509,11 +3444,32 @@ exports.cancelSubscriptionDao = async (orderId, userId, cancelFee = SUBSCRIPTION
             throw httpError(409, `This subscription is already ${currentStatus}`);
         }
 
+        const usedAllocatedCents = Math.round((Number(rows[0].usedallocated) || 0) * 100);
+        const cancelFeeCents = Math.round(parsedFee * 100);
+        const usedAllocated = Number((usedAllocatedCents / 100).toFixed(2));
+        const refundAmount = Number(((usedAllocatedCents - cancelFeeCents) / 100).toFixed(2));
+
         await connection.query(
             `UPDATE ordersubcriptions
              SET grpStatus = ?, cancelFee = ?
              WHERE orderId = ?`,
             [SUBSCRIPTION_CANCELLED_STATUS, parsedFee, id],
+        );
+
+        const [userUpdate] = await connection.query(
+            `UPDATE marketplaceusers
+             SET creditBalance = COALESCE(creditBalance, 0) + ?
+             WHERE id = ?`,
+            [refundAmount, userId],
+        );
+        if (!userUpdate || userUpdate.affectedRows === 0) {
+            throw httpError(404, "User not found");
+        }
+
+        await connection.query(
+            `INSERT INTO subcriptiontransaction (mainOrderId, note, amount)
+             VALUES (?, ?, ?)`,
+            [id, SUBSCRIPTION_CANCEL_TRANSACTION_NOTE, refundAmount],
         );
 
         await connection.commit();
@@ -3522,6 +3478,9 @@ exports.cancelSubscriptionDao = async (orderId, userId, cancelFee = SUBSCRIPTION
             status: SUBSCRIPTION_CANCELLED_STATUS,
             grpStatus: SUBSCRIPTION_CANCELLED_STATUS,
             cancelFee: parsedFee,
+            usedAllocated,
+            amount: refundAmount,
+            refundAmount,
         };
     } catch (err) {
         try {

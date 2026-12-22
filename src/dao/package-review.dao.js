@@ -2712,6 +2712,23 @@ exports.cancelOrderBeforeConfirmDao = async ({
             if (creditRows && creditRows.length > 0) {
                 newCreditBalance = parseFloat(creditRows[0].creditBalance || 0);
             }
+
+            // 4a. Wallet transaction tracking: the customer cancelled a paid
+            // order, so record the amount returned to the wallet.
+            // Runs on the same connection: if this insert fails, the status
+            // change and the credit refund are rolled back together.
+            if (Number(order.isPaid) === 1) {
+                await run(
+                    connection,
+                    `INSERT INTO returncanceltransaction (orderId, amount, note, createdAt)
+                     VALUES (?, ?, ?, NOW())`,
+                    [
+                        pOrderId,
+                        refundCreditAmount,
+                        "The customer voluntarily cancelled the order.",
+                    ],
+                );
+            }
         }
 
         // 5. Notifications (failures are logged but don't block the cancel)

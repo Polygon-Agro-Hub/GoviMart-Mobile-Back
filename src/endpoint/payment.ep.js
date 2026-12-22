@@ -139,6 +139,20 @@ exports.initiatePayment = asyncHandler(async (req, res) => {
 
     session.customerAddress = customerAddress;
 
+    // Record PENDING wallettransaction row for wallet recharge / clear balance sessions
+    if (paymentType === "clear_balance" || paymentType === "recharge_wallet") {
+      try {
+        await customerDao.createPendingWalletTransactionDao({
+          userId,
+          reference: session.orderId,
+          checkoutId: session.sessionId,
+          amount: Number(amount),
+        });
+      } catch (wtErr) {
+        console.warn("⚠️ [Payment EP] Could not record pending wallettransaction:", wtErr.message);
+      }
+    }
+
     return res.status(200).json({
       status: true,
       message: `${strategy.gatewayName} payment session created successfully`,
@@ -272,13 +286,21 @@ exports.handlePaymentsLkWebhook = asyncHandler(async (req, res) => {
         `[Payments.lk Webhook] Payment SUCCESS for order/ref: ${event.orderId}, paymentId: ${event.paymentId}`
       );
 
-      if (event.paymentType === "clear_balance" && event.userId) {
+      if (
+        (event.paymentType === "clear_balance" || event.paymentType === "recharge_wallet") &&
+        event.userId
+      ) {
         console.log(
-          `[Payments.lk Webhook] Auto-clearing credit balance for user ${event.userId} by Rs. ${event.amount}`
+          `[Payments.lk Webhook] Processing wallet credit for user ${event.userId} by Rs. ${event.amount}`
         );
         await customerDao.updateCreditBalanceDao(
           event.userId,
-          parseFloat(event.amount)
+          parseFloat(event.amount),
+          {
+            reference: event.orderId,
+            transactionId: event.paymentId,
+            checkoutId: payload?.data?.checkoutId || payload?.data?.checkout_id || null,
+          }
         );
       } else if (
         (event.orderId && (event.orderId.startsWith("SC_") || event.orderId.startsWith("CARDSAVE_"))) ||
@@ -427,13 +449,21 @@ exports.handlePayHereNotify = asyncHandler(async (req, res) => {
       const userId = Number(custom_2);
       const paymentType = custom_1;
 
-      if (paymentType === "clear_balance" && userId) {
+      if (
+        (paymentType === "clear_balance" || paymentType === "recharge_wallet") &&
+        userId
+      ) {
         console.log(
-          `[PayHere Webhook] Auto-clearing credit balance for user ${userId} by ${payhere_amount}`
+          `[PayHere Webhook] Processing wallet credit for user ${userId} by ${payhere_amount}`
         );
         await customerDao.updateCreditBalanceDao(
           userId,
-          parseFloat(payhere_amount)
+          parseFloat(payhere_amount),
+          {
+            reference: order_id,
+            transactionId: payment_id,
+            checkoutId: order_id,
+          }
         );
       } else {
         console.log(
@@ -530,7 +560,11 @@ exports.syncCheckout = asyncHandler(async (req, res) => {
 
     // Security check 1: IDOR protection - verify checkout reference belongs to authenticated user
     const refParts = reference.split("_");
-    if (reference.startsWith("CB_") && refParts.length >= 2) {
+    const isWalletRef =
+      reference.startsWith("CB_") ||
+      reference.startsWith("WLT_") ||
+      reference.startsWith("CREDIT_");
+    if (isWalletRef && refParts.length >= 2) {
       const refUserId = refParts[1];
       if (String(refUserId) !== String(userId)) {
         return res.status(403).json({
@@ -540,23 +574,30 @@ exports.syncCheckout = asyncHandler(async (req, res) => {
       }
     }
 
-    // Security check 2: Idempotency check to prevent replay attacks / double crediting
+    // Security check 2: Idempotency check (DB-backed inside updateCreditBalanceDao for wallet flows)
+    const paymentIsPaid = isCompleted || payment.status === "succeeded";
     const paymentRecordId = payment.id || checkoutId;
-    const isAlreadyProcessed = markPaymentProcessed(paymentRecordId);
+    const isAlreadyProcessed = paymentIsPaid ? markPaymentProcessed(paymentRecordId) : false;
 
-    if (
-      !isAlreadyProcessed &&
-      (isCompleted || payment.status === "succeeded") &&
-      (reference.startsWith("CB_") || reference.includes("CB"))
-    ) {
+    let walletResult = null;
+    if (paymentIsPaid && (isWalletRef || reference.includes("CB"))) {
       if (amountInLkr > 0) {
         console.log(
-          `[Sync Checkout] Auto-clearing balance for user ${userId} by Rs. ${amountInLkr}`
+          `[Sync Checkout] Processing wallet credit for user ${userId} by Rs. ${amountInLkr}`
         );
-        await customerDao.updateCreditBalanceDao(userId, parseFloat(amountInLkr));
+        walletResult = await customerDao.updateCreditBalanceDao(
+          userId,
+          parseFloat(amountInLkr),
+          {
+            reference: reference || checkoutId,
+            transactionId: payment.id || null,
+            checkoutId,
+          }
+        );
       }
     } else if (
-      (isCompleted || payment.status === "succeeded") &&
+      !isAlreadyProcessed &&
+      paymentIsPaid &&
       (reference.startsWith("SC_") || reference.startsWith("CARDSAVE_") || String(checkout?.description || "").includes("Save Card"))
     ) {
       // Standalone card setup verification: immediately auto-refund the Rs. 10
@@ -596,6 +637,7 @@ exports.syncCheckout = asyncHandler(async (req, res) => {
         isCompleted,
         card: savedCard || card,
         checkout,
+        wallet: walletResult,
       },
     });
   } catch (err) {
@@ -674,11 +716,23 @@ exports.chargeSavedCard = asyncHandler(async (req, res) => {
       paymentType,
     });
 
-    if (result.success && paymentType === "clear_balance") {
+    let walletResult = null;
+    if (
+      result.success &&
+      (paymentType === "clear_balance" || paymentType === "recharge_wallet")
+    ) {
       console.log(
-        `[Charge Saved Card] Auto-clearing credit balance for user ${userId} by Rs. ${amount}`
+        `[Charge Saved Card] Processing wallet credit for user ${userId} by Rs. ${amount}`
       );
-      await customerDao.updateCreditBalanceDao(userId, parseFloat(amount));
+      walletResult = await customerDao.updateCreditBalanceDao(
+        userId,
+        parseFloat(amount),
+        {
+          reference: result.orderId,
+          transactionId: result.paymentId,
+          checkoutId: result.paymentId,
+        }
+      );
     } else if (result.success && orderId) {
       console.log(
         `[Charge Saved Card] Auto-marking order paid for ${orderId} by Rs. ${amount}`
@@ -693,7 +747,7 @@ exports.chargeSavedCard = asyncHandler(async (req, res) => {
     return res.status(200).json({
       status: true,
       message: "Payment processed successfully with saved card",
-      data: result,
+      data: walletResult ? { ...result, wallet: walletResult } : result,
     });
   } catch (err) {
     console.error("❌ [Charge Saved Card Error]", err);
