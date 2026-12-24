@@ -2550,6 +2550,28 @@ exports.cancelOrderBeforeConfirmDao = async ({
                         [orderId],
                     );
 
+                    // Record cancelled paid subscription delivery in returncanceltransaction
+                    if (isSubOrder && created?.insertId) {
+                        const createdRows = await run(
+                            connection,
+                            `SELECT isPaid, amount FROM processorders WHERE id = ? LIMIT 1`,
+                            [created.insertId],
+                        );
+                        const createdOrder = createdRows && createdRows[0];
+                        if (createdOrder && Number(createdOrder.isPaid) === 1) {
+                            await run(
+                                connection,
+                                `INSERT INTO returncanceltransaction (orderId, amount, note, createdAt)
+                                 VALUES (?, ?, ?, NOW())`,
+                                [
+                                    created.insertId,
+                                    round2(parseFloat(createdOrder.amount) || 0),
+                                    "The customer voluntarily cancelled the order.",
+                                ],
+                            );
+                        }
+                    }
+
                     await commit(connection);
 
                     return {
@@ -2712,23 +2734,34 @@ exports.cancelOrderBeforeConfirmDao = async ({
             if (creditRows && creditRows.length > 0) {
                 newCreditBalance = parseFloat(creditRows[0].creditBalance || 0);
             }
+        }
 
-            // 4a. Wallet transaction tracking: the customer cancelled a paid
-            // order, so record the amount returned to the wallet.
-            // Runs on the same connection: if this insert fails, the status
-            // change and the credit refund are rolled back together.
-            if (Number(order.isPaid) === 1) {
-                await run(
-                    connection,
-                    `INSERT INTO returncanceltransaction (orderId, amount, note, createdAt)
-                     VALUES (?, ?, ?, NOW())`,
-                    [
-                        pOrderId,
-                        refundCreditAmount,
-                        "The customer voluntarily cancelled the order.",
-                    ],
-                );
-            }
+        // 4a. Transaction tracking: whenever a paid order (isPaid = 1) is
+        // cancelled through confirmation, record processorders.id, amount, and note.
+        // Runs on the same connection so failures roll back the entire cancel.
+        if (Number(order.isPaid) === 1) {
+            const rawOrderAmount = parseFloat(order.amount);
+            const rawPaidSum = round2(
+                (parseFloat(order.creditPaid) || 0) +
+                    (parseFloat(order.moneyPaid) || 0),
+            );
+            const transactionAmount =
+                Number.isFinite(rawOrderAmount) && rawOrderAmount > 0
+                    ? round2(rawOrderAmount)
+                    : rawPaidSum > 0
+                      ? rawPaidSum
+                      : round2(refundCreditAmount);
+
+            await run(
+                connection,
+                `INSERT INTO returncanceltransaction (orderId, amount, note, createdAt)
+                 VALUES (?, ?, ?, NOW())`,
+                [
+                    pOrderId,
+                    transactionAmount,
+                    "The customer voluntarily cancelled the order.",
+                ],
+            );
         }
 
         // 5. Notifications (failures are logged but don't block the cancel)
