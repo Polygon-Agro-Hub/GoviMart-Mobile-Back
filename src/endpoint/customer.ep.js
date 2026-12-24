@@ -214,6 +214,27 @@ exports.getAccountDetails = asyncHandler(async (req, res) => {
   }
 });
 
+exports.getSubscriptionAllocations = asyncHandler(async (req, res) => {
+  try {
+    const rows = await customerDao.getSubscriptionAllocationsDao(req.user.id);
+
+    const data = rows.map((row) => ({
+      id: String(row.id),
+      name: row.packageName || `Subscription Order #${row.orderId}`,
+      remainingAmount: Number(row.usedAllocated || 0),
+      endsOn: row.endsOn,
+      pausedUntil: row.pausedUntil || undefined,
+    }));
+
+    return res.status(200).json({ status: true, data });
+  } catch (error) {
+    console.error("❌ Subscription allocation fetch error:", error);
+    return res
+      .status(500)
+      .json({ status: false, message: "Failed to load subscriptions" });
+  }
+});
+
 // ---------- Add User Address ----------
 exports.addAddress = asyncHandler(async (req, res) => {
   try {
