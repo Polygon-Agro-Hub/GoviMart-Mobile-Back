@@ -307,7 +307,7 @@ exports.handlePaymentsLkWebhook = asyncHandler(async (req, res) => {
         event.paymentType === "save_card"
       ) {
         console.log(
-          `[Payments.lk Webhook] Auto-refunding Rs. 10 card setup verification for payment ${event.paymentId}`
+          `[Payments.lk Webhook] Auto-refunding Rs. 2 card setup verification for payment ${event.paymentId}`
         );
         try {
           await strategy.refundPayment(event.paymentId, null, "Card verification auto-refund");
@@ -600,16 +600,16 @@ exports.syncCheckout = asyncHandler(async (req, res) => {
       paymentIsPaid &&
       (reference.startsWith("SC_") || reference.startsWith("CARDSAVE_") || String(checkout?.description || "").includes("Save Card"))
     ) {
-      // Standalone card setup verification: immediately auto-refund the Rs. 10
+      // Standalone card setup verification: immediately auto-refund the Rs. 2
       const paymentIdToRefund = payment.id || checkout?.payment?.id;
       if (paymentIdToRefund) {
         console.log(
-          `[Sync Checkout] Auto-refunding Rs. 10 card setup verification for payment ${paymentIdToRefund}`
+          `[Sync Checkout] Auto-refunding Rs. 2 card setup verification for payment ${paymentIdToRefund}`
         );
         try {
           await strategy.refundPayment(
             paymentIdToRefund,
-            payment.amountCents || 1000,
+            payment.amountCents || 200,
             "Card verification auto-refund"
           );
         } catch (refErr) {
