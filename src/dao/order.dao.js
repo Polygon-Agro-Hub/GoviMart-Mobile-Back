@@ -2599,9 +2599,16 @@ exports.hasUserUsedCouponDao = (userId, couponId) => {
             WHERE o.userId = ?
               AND po.couponId = ?
               AND po.isCoupon = 1
+            UNION ALL
+            SELECT 1
+            FROM ordercoupon oc
+            INNER JOIN processorders po ON oc.orderId = po.id
+            INNER JOIN orders o ON po.orderId = o.id
+            WHERE o.userId = ?
+              AND oc.couponId = ?
             LIMIT 1
         `;
-        db.collectionofficer.query(sql, [userId, couponId], (err, results) => {
+        db.collectionofficer.query(sql, [userId, couponId, userId, couponId], (err, results) => {
             if (err) return reject(err);
             resolve(Boolean(results && results.length > 0));
         });
@@ -2653,11 +2660,50 @@ exports.hasUserUsedCouponWithTransactionDao = (connection, userId, couponId) => 
             WHERE o.userId = ?
               AND po.couponId = ?
               AND po.isCoupon = 1
+            UNION ALL
+            SELECT 1
+            FROM ordercoupon oc
+            INNER JOIN processorders po ON oc.orderId = po.id
+            INNER JOIN orders o ON po.orderId = o.id
+            WHERE o.userId = ?
+              AND oc.couponId = ?
             LIMIT 1
         `;
-        connection.query(sql, [userId, couponId], (err, results) => {
+        connection.query(sql, [userId, couponId, userId, couponId], (err, results) => {
             if (err) return reject(err);
             resolve(Boolean(results && results.length > 0));
+        });
+    });
+};
+
+/**
+ * Insert applied coupon rows into ordercoupon table (orderId -> processorders.id)
+ */
+exports.saveOrderCouponsWithTransactionDao = (connection, processOrderId, couponIds = []) => {
+    return new Promise((resolve, reject) => {
+        const pOrderId = Number(processOrderId);
+        const uniqueIds = [
+            ...new Set(
+                (Array.isArray(couponIds) ? couponIds : [])
+                    .map((id) => Number(id))
+                    .filter((id) => Number.isInteger(id) && id > 0),
+            ),
+        ];
+
+        if (!Number.isInteger(pOrderId) || pOrderId <= 0 || uniqueIds.length === 0) {
+            return resolve({ affectedRows: 0 });
+        }
+
+        const placeholders = uniqueIds.map(() => "(?, ?)").join(", ");
+        const params = [];
+        uniqueIds.forEach((cid) => {
+            params.push(pOrderId, cid);
+        });
+
+        const sql = `INSERT INTO ordercoupon (orderId, couponId) VALUES ${placeholders}`;
+        connection.query(sql, params, (err, result) => {
+            if (err) return reject(err);
+            resolve({ affectedRows: result?.affectedRows || 0 });
         });
     });
 };
@@ -2671,7 +2717,7 @@ exports.incrementCouponUsedCountWithTransactionDao = (connection, couponId) => {
             UPDATE coupon
             SET usedCount = COALESCE(usedCount, 0) + 1
             WHERE id = ?
-              AND LOWER(category) IN ('vouchers', 'giveaway')
+              AND LOWER(category) IN ('vouchers', 'giveaway', 'selling')
               AND COALESCE(usedCount, 0) < (
                   CASE
                       WHEN LOWER(category) = 'giveaway' AND COALESCE(allowCount, 0) <= 0 THEN 1
@@ -2743,8 +2789,16 @@ exports.getAvailableCouponsDao = (userId = null) => {
                   AND po.couponId = coupon.id
                   AND po.isCoupon = 1
               )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM ordercoupon oc
+                INNER JOIN processorders po ON oc.orderId = po.id
+                INNER JOIN orders o ON po.orderId = o.id
+                WHERE o.userId = ?
+                  AND oc.couponId = coupon.id
+              )
             `;
-            params.push(userId);
+            params.push(userId, userId);
         }
 
         const sql = `

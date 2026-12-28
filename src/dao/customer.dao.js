@@ -251,6 +251,43 @@ exports.getAccountDetailsDao = async (userId) => {
   return results;
 };
 
+exports.getSubscriptionAllocationsDao = async (userId) => {
+  // "Today" in Sri Lanka time, whatever timezone the DB server uses
+  const today = "DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'))";
+
+  const query = `
+    SELECT
+      os.id,
+      os.orderId,
+      (
+        SELECT GROUP_CONCAT(
+          DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', '
+        )
+        FROM processorders po
+        INNER JOIN orderpackage op ON op.orderId = po.id
+        INNER JOIN marketplacepackages mp ON mp.id = op.packageId
+        WHERE po.orderId = o.id
+      ) AS packageName,
+      os.usedallocated AS usedAllocated,
+      DATE_FORMAT(os.lastSheduleDate, '%Y-%m-%d') AS endsOn,
+      (
+        SELECT DATE_FORMAT(MAX(opd.pauseDate), '%Y-%m-%d')
+        FROM orderpauseddates opd
+        WHERE opd.orderId = o.id AND opd.pauseDate >= ${today}
+      ) AS pausedUntil
+    FROM orders o
+    INNER JOIN ordersubcriptions os ON os.orderId = o.id
+    WHERE o.userId = ?
+      AND o.ordType = 'Subscription'
+      AND o.orderApp = 'Marketplace'
+      AND os.lastSheduleDate >= ${today}
+      AND os.usedallocated IS NOT NULL
+    ORDER BY os.lastSheduleDate ASC
+  `;
+  const [results] = await db.collectionofficer.promise().query(query, [userId]);
+  return results;
+};
+
 exports.addAddressDao = async (customerId, addressData) => {
   const {
     buildingType,

@@ -47,7 +47,7 @@ class PaymentsLkStrategy extends PaymentStrategy {
 
     let amount = rawAmount;
     if (paymentType === "save_card" && (!amount || Number(amount) <= 0)) {
-      amount = 10; // Nominal LKR 10.00 verification fee for card setup
+      amount = 2; // Nominal LKR 2.00 verification fee for card setup
     }
 
     if (!amount || isNaN(Number(amount)) || Number(amount) <= 0) {

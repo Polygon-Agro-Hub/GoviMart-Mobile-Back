@@ -314,6 +314,7 @@ const validateCouponEligibility = (
     const categoryLower = String(couponData.category || "").toLowerCase();
     const isVoucher = categoryLower === "vouchers";
     const isGiveaway = categoryLower === "giveaway";
+    const isSelling = categoryLower === "selling";
     const rawAllowCount = Number(couponData.allowCount) || 0;
     const effectiveAllowCount = isGiveaway && rawAllowCount <= 0 ? 1 : rawAllowCount;
     const usedCount = Number(couponData.usedCount) || 0;
@@ -326,19 +327,30 @@ const validateCouponEligibility = (
                 message: "The coupon has already reached its maximum number of uses.",
             };
         }
+    } else if (isSelling && rawAllowCount > 0 && usedCount >= rawAllowCount) {
+        return {
+            ok: false,
+            statusCode: 400,
+            message: "The voucher has already reached its maximum number of uses.",
+        };
     }
 
     if (alreadyUsed) {
         return {
             ok: false,
             statusCode: 400,
-            message: isVoucher || isGiveaway
+            message: isVoucher || isGiveaway || isSelling
                 ? "You have already used this voucher."
                 : "You have already used this coupon.",
         };
     }
 
-    return { ok: true, isFreeDeliveryCoupon, isVoucher: isVoucher || isGiveaway };
+    return {
+        ok: true,
+        isFreeDeliveryCoupon,
+        isVoucher: isVoucher || isGiveaway || isSelling,
+        isSelling,
+    };
 };
 
 exports.checkCouponAvalability = async (req, res) => {
@@ -463,6 +475,7 @@ exports.checkCouponAvalability = async (req, res) => {
             discountFormatted: formatPrice(discount),
             type: couponData.type,
             code: couponData.code,
+            isStackable: Boolean(eligibility.isSelling),
         });
     } catch (err) {
         console.error("❌ Error validating coupon:", err);
@@ -524,8 +537,31 @@ exports.createOrder = asyncHandler(async (req, res) => {
         buildingNo, buildingName, flatNumber, floorNumber, saveAs,
         centerId, scheduleType, deliveryDate, timeSlot,
         recurringDays, selectedDays, validityWeeks, validityPeriod, calculatedOrders,
-        geoLatitude, geoLongitude, isCoupon, couponId, couponValue, couponType, couponCode,
+        geoLatitude, geoLongitude, isCoupon, couponId, couponValue, couponType, couponCode, coupons,
     } = checkoutDetails;
+
+    // Normalize coupon list (supports both legacy single coupon and stacked Selling voucher + free vouchers/promos)
+    const rawCouponsArray = Array.isArray(coupons) ? coupons : [];
+    const requestedCoupons = rawCouponsArray.length > 0
+        ? rawCouponsArray.map((c) => ({
+            couponId: c?.couponId ?? null,
+            couponCode: c?.code ?? null,
+            couponValue: parseFloat(c?.couponValue ?? c?.discount) || 0,
+            couponType: c?.type || null,
+            category: c?.category || null,
+            isFreeDelivery: Boolean(c?.isFreeDelivery) || isFreeDeliveryCouponType(c?.type),
+        }))
+        : (isCoupon && (couponId || couponCode)
+            ? [{
+                couponId: couponId ?? null,
+                couponCode: couponCode ?? null,
+                couponValue: parseFloat(couponValue) || 0,
+                couponType: couponType || null,
+                category: null,
+                isFreeDelivery: isFreeDeliveryCouponType(couponType),
+            }]
+            : []);
+    const hasAppliedCoupons = Boolean(isCoupon || requestedCoupons.length > 0);
 
     const isSubscriptionOrder = Boolean(isSubscription && subscriptionPlan);
     const resolvedIsFinalizeImdt = isSubscriptionOrder
@@ -744,12 +780,22 @@ exports.createOrder = asyncHandler(async (req, res) => {
     }
 
     const isFreeDeliveryCoupon = Boolean(
-        isCoupon && couponType && (
-            String(couponType).toLowerCase().includes("free") ||
-            String(couponType).toLowerCase().includes("delivery")
+        hasAppliedCoupons && (
+            requestedCoupons.some((c) => c.isFreeDelivery || isFreeDeliveryCouponType(c.couponType)) ||
+            (requestedCoupons.length === 0 && isFreeDeliveryCouponType(couponType))
         )
     );
-    const finalCouponValue = isFreeDeliveryCoupon ? 0 : (parseFloat(couponValue) || 0);
+    const summedRequestedCouponValue = requestedCoupons.length > 0
+        ? parseFloat(
+            requestedCoupons
+                .reduce((sum, c) => {
+                    const freeDel = c.isFreeDelivery || isFreeDeliveryCouponType(c.couponType);
+                    return sum + (freeDel ? 0 : (parseFloat(c.couponValue) || 0));
+                }, 0)
+                .toFixed(2),
+        )
+        : (isFreeDeliveryCoupon ? 0 : (parseFloat(couponValue) || 0));
+    const finalCouponValue = summedRequestedCouponValue;
     const finalDeliveryCharge = (isSubscriptionOrder || isFreeDeliveryCoupon)
         ? 0
         : (isHomeDelivery ? (parseFloat(deliveryCharge) || 0) : 0);
@@ -983,82 +1029,152 @@ exports.createOrder = asyncHandler(async (req, res) => {
             }
 
             try {
-                // ── 5.0. Validate and lock coupon if applied ──────────────────
+                // ── 5.0. Validate and lock all applied coupon(s) ───────────────
                 let resolvedCouponId = null;
+                let resolvedCouponIds = [];
                 let resolvedCouponType = couponType || null;
                 let resolvedCouponCategory = null;
-                if (isCoupon) {
-                    const couponRow = await RetailOrderDao.getCouponForUpdateWithTransactionDao(connection, {
-                        couponId,
-                        couponCode,
-                    });
-                    if (!couponRow) {
-                        const couponErr = new Error("Invalid or unavailable coupon.");
-                        couponErr.code = "COUPON_INVALID";
-                        throw couponErr;
-                    }
+                let hasVoucherCategoryCoupon = false;
+                let resolvedCouponValue = finalCouponValue;
+                let resolvedAnyFreeDelivery = isFreeDeliveryCoupon;
+                if (hasAppliedCoupons && requestedCoupons.length > 0) {
+                    const seenCouponIds = new Set();
+                    let resolvedFirstIsSelling = false;
+                    const fmt = (n) =>
+                        Number(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                    let serverCouponValueCents = 0;
 
-                    const alreadyUsed = await RetailOrderDao.hasUserUsedCouponWithTransactionDao(
-                        connection,
-                        userId,
-                        couponRow.id,
-                    );
-                    const couponCheck = validateCouponEligibility(couponRow, {
-                        deliveryMethod,
-                        currentDate: new Date(),
-                        alreadyUsed,
-                    });
-                    if (!couponCheck.ok) {
-                        const couponErr = new Error(couponCheck.message);
-                        couponErr.code = "COUPON_INVALID";
-                        throw couponErr;
-                    }
-
-                    const packageOnlyCoupon = isPackageOnlyCoupon(couponRow.applicatedTo);
-                    if (packageOnlyCoupon && !hasPackages) {
-                        const couponErr = new Error("Valid only for orders containing at least one package.");
-                        couponErr.code = "COUPON_INVALID";
-                        throw couponErr;
-                    }
-
-                    const applicableLimitBase = packageOnlyCoupon
-                        ? calculatedPackagesTotal
-                        : calculatedDiscountedItemsTotal;
-
-                    if (
-                        couponRow.checkLimit === 1 &&
-                        couponRow.priceLimit != null &&
-                        applicableLimitBase + 0.01 < Number(couponRow.priceLimit)
-                    ) {
-                        const fmt = (n) =>
-                            Number(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-                        const couponErr = new Error(
-                            packageOnlyCoupon
-                                ? `This coupon is valid only for packages in your order. A minimum package total of Rs. ${fmt(couponRow.priceLimit)} is required.`
-                                : `This coupon is valid for minimum purchase of Rs. ${fmt(couponRow.priceLimit)}`,
-                        );
-                        couponErr.code = "COUPON_INVALID";
-                        throw couponErr;
-                    }
-
-                    resolvedCouponId = couponRow.id;
-                    resolvedCouponType = couponRow.type || couponType || null;
-                    resolvedCouponCategory = couponRow.category || "Promos";
-
-                    // Claim voucher slot upfront while holding the FOR UPDATE row lock
-                    if (
-                        resolvedCouponId &&
-                        ["vouchers", "giveaway"].includes(String(resolvedCouponCategory || "").toLowerCase())
-                    ) {
-                        const incRes = await RetailOrderDao.incrementCouponUsedCountWithTransactionDao(
-                            connection,
-                            resolvedCouponId,
-                        );
-                        if (!incRes || incRes.affectedRows !== 1) {
-                            const couponErr = new Error("The coupon has already reached its maximum number of uses.");
+                    for (let idx = 0; idx < requestedCoupons.length; idx++) {
+                        const reqCoupon = requestedCoupons[idx];
+                        const couponRow = await RetailOrderDao.getCouponForUpdateWithTransactionDao(connection, {
+                            couponId: reqCoupon.couponId,
+                            couponCode: reqCoupon.couponCode,
+                        });
+                        if (!couponRow) {
+                            const couponErr = new Error("Invalid or unavailable coupon.");
                             couponErr.code = "COUPON_INVALID";
                             throw couponErr;
                         }
+
+                        if (seenCouponIds.has(couponRow.id)) {
+                            const couponErr = new Error("Duplicate coupon cannot be applied more than once.");
+                            couponErr.code = "COUPON_INVALID";
+                            throw couponErr;
+                        }
+                        seenCouponIds.add(couponRow.id);
+
+                        const rowCategoryLower = String(couponRow.category || "").trim().toLowerCase();
+                        const isRowSelling = rowCategoryLower === "selling";
+
+                        // Stacking rule: multiple coupons are allowed ONLY when the first coupon is a Selling voucher
+                        if (idx > 0) {
+                            if (!resolvedFirstIsSelling) {
+                                const couponErr = new Error(
+                                    "Additional vouchers or coupons can only be added after applying a Selling voucher first.",
+                                );
+                                couponErr.code = "COUPON_INVALID";
+                                throw couponErr;
+                            }
+                            if (isRowSelling) {
+                                const couponErr = new Error(
+                                    "Only one Selling voucher can be applied per order. You can add free vouchers or promo coupons.",
+                                );
+                                couponErr.code = "COUPON_INVALID";
+                                throw couponErr;
+                            }
+                        } else {
+                            resolvedFirstIsSelling = isRowSelling;
+                        }
+
+                        const alreadyUsed = await RetailOrderDao.hasUserUsedCouponWithTransactionDao(
+                            connection,
+                            userId,
+                            couponRow.id,
+                        );
+                        const couponCheck = validateCouponEligibility(couponRow, {
+                            deliveryMethod,
+                            currentDate: new Date(),
+                            alreadyUsed,
+                        });
+                        if (!couponCheck.ok) {
+                            const couponErr = new Error(couponCheck.message);
+                            couponErr.code = "COUPON_INVALID";
+                            throw couponErr;
+                        }
+
+                        const packageOnlyCoupon = isPackageOnlyCoupon(couponRow.applicatedTo);
+                        if (packageOnlyCoupon && !hasPackages) {
+                            const couponErr = new Error("Valid only for orders containing at least one package.");
+                            couponErr.code = "COUPON_INVALID";
+                            throw couponErr;
+                        }
+
+                        const applicableLimitBase = packageOnlyCoupon
+                            ? calculatedPackagesTotal
+                            : calculatedDiscountedItemsTotal;
+
+                        if (
+                            couponRow.checkLimit === 1 &&
+                            couponRow.priceLimit != null &&
+                            applicableLimitBase + 0.01 < Number(couponRow.priceLimit)
+                        ) {
+                            const couponErr = new Error(
+                                packageOnlyCoupon
+                                    ? `This coupon is valid only for packages in your order. A minimum package total of Rs. ${fmt(couponRow.priceLimit)} is required.`
+                                    : `This coupon is valid for minimum purchase of Rs. ${fmt(couponRow.priceLimit)}`,
+                            );
+                            couponErr.code = "COUPON_INVALID";
+                            throw couponErr;
+                        }
+
+                        if (couponCheck.isFreeDeliveryCoupon) {
+                            resolvedAnyFreeDelivery = true;
+                        } else if (couponRow.type === "Percentage") {
+                            const pctVal = (applicableLimitBase * (Number(couponRow.percentage) || 0)) / 100;
+                            serverCouponValueCents += Math.round(pctVal * 100);
+                        } else if (couponRow.type === "Fixed Amount") {
+                            const rawFix = parseFloat(couponRow.fixDiscount) || 0;
+                            const effFix = packageOnlyCoupon ? Math.min(rawFix, applicableLimitBase) : rawFix;
+                            serverCouponValueCents += Math.round(effFix * 100);
+                        }
+
+                        resolvedCouponIds.push(couponRow.id);
+                        if (rowCategoryLower === "vouchers") {
+                            hasVoucherCategoryCoupon = true;
+                        }
+                        if (idx === 0) {
+                            resolvedCouponId = couponRow.id;
+                            resolvedCouponType = couponRow.type || reqCoupon.couponType || couponType || null;
+                            resolvedCouponCategory = couponRow.category || "Promos";
+                        }
+
+                        // Claim voucher slot upfront while holding the FOR UPDATE row lock
+                        const shouldIncrementCount =
+                            ["vouchers", "giveaway"].includes(rowCategoryLower) ||
+                            (rowCategoryLower === "selling" && (Number(couponRow.allowCount) || 0) > 0);
+                        if (shouldIncrementCount) {
+                            const incRes = await RetailOrderDao.incrementCouponUsedCountWithTransactionDao(
+                                connection,
+                                couponRow.id,
+                            );
+                            if (!incRes || incRes.affectedRows !== 1) {
+                                const couponErr = new Error("The coupon has already reached its maximum number of uses.");
+                                couponErr.code = "COUPON_INVALID";
+                                throw couponErr;
+                            }
+                        }
+                    }
+
+                    // Keep summed coupon value synced to validated coupons (capped cleanly to prevent drift)
+                    if (serverCouponValueCents > 0) {
+                        const serverTotal = parseFloat((serverCouponValueCents / 100).toFixed(2));
+                        if (Math.abs(serverTotal - finalCouponValue) <= 1.0) {
+                            resolvedCouponValue = finalCouponValue;
+                        } else {
+                            resolvedCouponValue = serverTotal;
+                        }
+                    } else if (resolvedAnyFreeDelivery) {
+                        resolvedCouponValue = 0;
                     }
                 }
 
@@ -1075,9 +1191,9 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     phone1: resolvedPhone1,
                     phonecode2: phoneCode2 || null,
                     phone2: phone2 || null,
-                    isCoupon: isCoupon || false,
+                    isCoupon: hasAppliedCoupons,
                     couponId: resolvedCouponId,
-                    couponValue: finalCouponValue,
+                    couponValue: resolvedCouponValue,
                     couponType: resolvedCouponType,
                     total: parseFloat(calculatedNormalItemsTotal.toFixed(2)),
                     fullTotal: calculatedGrandTotal,
@@ -1123,10 +1239,10 @@ exports.createOrder = asyncHandler(async (req, res) => {
                         ? subscriptionSinglePackagePrice
                         : calculatedGrandTotal;
                 const firstOrderFinancials = {
-                    isCoupon: isCoupon ? 1 : 0,
-                    couponId: isCoupon ? resolvedCouponId : null,
-                    couponType: isCoupon ? resolvedCouponType || null : null,
-                    couponValue: finalCouponValue,
+                    isCoupon: hasAppliedCoupons ? 1 : 0,
+                    couponId: hasAppliedCoupons ? resolvedCouponId : null,
+                    couponType: hasAppliedCoupons ? resolvedCouponType || null : null,
+                    couponValue: resolvedCouponValue,
                     total:
                         isSubscriptionOrder && subscriptionSinglePackagePrice !== null
                             ? subscriptionSinglePackagePrice
@@ -1306,6 +1422,15 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     );
                 }
 
+                // ── 5d-3. Record all applied coupon IDs in ordercoupon table ─
+                if (primaryProcessOrderId && resolvedCouponIds.length > 0) {
+                    await RetailOrderDao.saveOrderCouponsWithTransactionDao(
+                        connection,
+                        primaryProcessOrderId,
+                        resolvedCouponIds,
+                    );
+                }
+
                 // ── 5e. Deduct credit balance from marketplaceusers if used ────
                 if (effectiveCredit > 0) {
                     await RetailOrderDao.deductUserCreditBalanceWithTransactionDao(
@@ -1401,13 +1526,13 @@ exports.createOrder = asyncHandler(async (req, res) => {
 
                     // ── Giveaway Voucher Email Dispatch (best-effort, after commit) ──
                     console.log(
-                        `🎁 [createOrder Giveaway] Check: orderId=${orderId}, isCoupon=${Boolean(isCoupon)}, ` +
+                        `🎁 [createOrder Giveaway] Check: orderId=${orderId}, isCoupon=${Boolean(hasAppliedCoupons)}, ` +
                         `couponId=${resolvedCouponId || "none"}, couponCode=${couponCode || "none"}, ` +
-                        `resolvedCategory=${resolvedCouponCategory || "none"}`
+                        `resolvedCategory=${resolvedCouponCategory || "none"}, hasVoucher=${hasVoucherCategoryCoupon}`
                     );
                     if (
-                        isCoupon &&
-                        String(resolvedCouponCategory || "").toLowerCase() === "vouchers"
+                        hasAppliedCoupons &&
+                        (String(resolvedCouponCategory || "").toLowerCase() === "vouchers" || hasVoucherCategoryCoupon)
                     ) {
                         (async () => {
                             try {
