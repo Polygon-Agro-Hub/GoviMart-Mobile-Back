@@ -61,11 +61,17 @@ describe("Main packages and packageaddon Add-on loading", () => {
           { packageId: 536, name: "Beans", count: 1 },
         ]);
       }
+      if (sql.includes("FROM definepackage df")) {
+        return cb(null, [
+          { packageId: 536, savings: "200.00" },
+          { packageId: 537, savings: "-50.00" },
+        ]);
+      }
       return cb(null, []);
     });
 
     const map = await productDao.getAddOnsForPackagesDao([534, 534, 0, null]);
-    expect(db.collectionofficer.query).toHaveBeenCalledTimes(2);
+    expect(db.collectionofficer.query).toHaveBeenCalledTimes(3);
 
     const [addonSql, addonParams] = db.collectionofficer.query.mock.calls[0];
     expect(addonSql).toContain("FROM packageaddon pa");
@@ -80,11 +86,19 @@ describe("Main packages and packageaddon Add-on loading", () => {
     expect(itemsSql).not.toContain("definePackageId");
     expect(itemsParams).toEqual([536, 537]);
 
+    const [savingsSql, savingsParams] = db.collectionofficer.query.mock.calls[2];
+    expect(savingsSql).toContain("FROM definepackage df");
+    expect(savingsSql).toContain("dfi.qty");
+    expect(savingsSql).toContain("mi.discountedPrice");
+    expect(savingsSql).toContain("mi.pkgBasePrice");
+    expect(savingsParams).toEqual([536, 537, 536, 537]);
+
     expect(map[534]).toHaveLength(2);
     expect(map[534][0]).toEqual({
       id: 536,
       name: "Mobile Regular Pack Add On 1",
       price: 9,
+      savings: 200,
       description: "Fresh add-on 1",
       image: "https://cdn/addon1.png",
       packageType: "One Time",
@@ -99,6 +113,7 @@ describe("Main packages and packageaddon Add-on loading", () => {
       id: 537,
       name: "Mobile Regular Pack Add On 02",
       price: 9,
+      savings: 0,
       description: "",
       items: [],
       totalItems: 1,

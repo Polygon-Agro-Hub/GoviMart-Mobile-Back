@@ -312,44 +312,87 @@ exports.getAddOnsForPackagesDao = (mainPackageIds) => {
         ORDER BY pd.id ASC
       `;
 
-      db.collectionofficer.query(itemsSql, addOnIds, (itemErr, itemRows) => {
-        if (itemErr) return reject(itemErr);
+      const savingsSql = `
+        SELECT
+          df.packageId,
+          COALESCE(SUM((COALESCE(mi.discountedPrice, 0) * COALESCE(dfi.qty, 0)) - (COALESCE(mi.pkgBasePrice, 0) * COALESCE(dfi.qty, 0))), 0) AS savings
+        FROM definepackage df
+        INNER JOIN (
+          SELECT packageId, MAX(createdAt) AS max_createdAt
+          FROM definepackage
+          WHERE packageId IN (${itemPlaceholders})
+          GROUP BY packageId
+        ) df_latest ON df.packageId = df_latest.packageId AND df.createdAt = df_latest.max_createdAt
+        INNER JOIN definepackageitems dfi ON df.id = dfi.definePackageId
+        INNER JOIN marketplaceitems mi ON mi.id = dfi.productId
+        WHERE df.packageId IN (${itemPlaceholders})
+        GROUP BY df.packageId
+      `;
 
-        const itemsByPkg = {};
-        for (const item of itemRows || []) {
-          const pkgId = Number(item.packageId);
-          if (!itemsByPkg[pkgId]) itemsByPkg[pkgId] = [];
-          itemsByPkg[pkgId].push({
-            name: item.name,
-            count: Number(item.count) || 1,
+      Promise.all([
+        new Promise((res, rej) => {
+          db.collectionofficer.query(itemsSql, addOnIds, (itemErr, itemRows) => {
+            if (itemErr) return rej(itemErr);
+            res(itemRows || []);
           });
-        }
+        }),
+        new Promise((res, rej) => {
+          db.collectionofficer.query(
+            savingsSql,
+            [...addOnIds, ...addOnIds],
+            (savErr, savRows) => {
+              if (savErr) return rej(savErr);
+              res(savRows || []);
+            },
+          );
+        }),
+      ])
+        .then(([itemRows, savRows]) => {
+          const itemsByPkg = {};
+          for (const item of itemRows) {
+            const pkgId = Number(item.packageId);
+            if (!itemsByPkg[pkgId]) itemsByPkg[pkgId] = [];
+            itemsByPkg[pkgId].push({
+              name: item.name,
+              count: Number(item.count) || 1,
+            });
+          }
 
-        const result = {};
-        for (const row of addOnRows) {
-          const mainId = Number(row.mainId);
-          const subId = Number(row.id);
-          const items = itemsByPkg[subId] || [];
-          const totalItems = items.reduce((sum, it) => sum + (it.count || 0), 0);
+          const savingsByPkg = {};
+          for (const row of savRows) {
+            const pkgId = Number(row.packageId);
+            const val = Number(row.savings) || 0;
+            savingsByPkg[pkgId] = val > 0 ? Math.round(val * 100) / 100 : 0;
+          }
 
-          if (!result[mainId]) result[mainId] = [];
-          if (result[mainId].some((existing) => existing.id === subId)) continue;
+          const result = {};
+          for (const row of addOnRows) {
+            const mainId = Number(row.mainId);
+            const subId = Number(row.id);
+            const items = itemsByPkg[subId] || [];
+            const totalItems = items.reduce((sum, it) => sum + (it.count || 0), 0);
+            const savings = savingsByPkg[subId] || 0;
 
-          result[mainId].push({
-            id: subId,
-            name: row.name,
-            price: Number(row.price) || 0,
-            description: row.description || "",
-            image: row.image || null,
-            packageType: row.packageType || null,
-            endDate: row.endDate || null,
-            totalItems: totalItems || 1,
-            items,
-          });
-        }
+            if (!result[mainId]) result[mainId] = [];
+            if (result[mainId].some((existing) => existing.id === subId)) continue;
 
-        resolve(result);
-      });
+            result[mainId].push({
+              id: subId,
+              name: row.name,
+              price: Number(row.price) || 0,
+              savings,
+              description: row.description || "",
+              image: row.image || null,
+              packageType: row.packageType || null,
+              endDate: row.endDate || null,
+              totalItems: totalItems || 1,
+              items,
+            });
+          }
+
+          resolve(result);
+        })
+        .catch(reject);
     });
   });
 };
