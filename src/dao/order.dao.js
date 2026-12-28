@@ -1900,177 +1900,64 @@ exports.getRetailOrderHistoryDao = async (userId) => {
             }
 
             try {
-                const subParentIds = Array.from(
-                    new Set(
-                        (orders || [])
-                            .filter((o) => {
-                                const st = resolveSubscriptionType(
-                                    o.scheduleType,
-                                    o.validityPeriod,
-                                    o.ordType,
-                                );
-                                return (
-                                    st === "Package" ||
-                                    (st !== "One Time" && Number(o.isPackage) === 1)
-                                );
-                            })
-                            .map((o) => o.parentOrderId)
-                            .filter(Boolean),
-                    ),
-                );
+                const normalizedOrders = (orders || []).map((order) => {
+                    const fullTotal = parseFloat(order.fullTotal || 0).toFixed(2);
+                    const subscriptionType = resolveSubscriptionType(
+                        order.scheduleType,
+                        order.validityPeriod,
+                        order.ordType,
+                    );
+                    const isSubscription = subscriptionType !== "One Time";
+                    const resolvedPkgPrice = isSubscription && order.packageId
+                        ? resolveSubscriptionPackagePrice(order, {
+                            validityPeriod: order.validityPeriod,
+                            ordType: order.ordType,
+                            scheduleType: order.scheduleType,
+                        })
+                        : null;
 
-                const buildNormalizedOrders = (pkgRowsByParentId) => {
-                    const normalizedOrders = (orders || []).map((order) => {
-                        const fullTotal = parseFloat(order.fullTotal || 0).toFixed(2);
-                        const subscriptionType = resolveSubscriptionType(
-                            order.scheduleType,
-                            order.validityPeriod,
-                            order.ordType,
-                        );
-                        const isSubscription = subscriptionType !== "One Time";
-                        const resolvedPkgPrice = isSubscription && order.packageId
-                            ? resolveSubscriptionPackagePrice(order, {
-                                validityPeriod: order.validityPeriod,
-                                ordType: order.ordType,
-                                scheduleType: order.scheduleType,
-                            })
-                            : null;
+                    return {
+                        // processorders.id (falls back to orders.id if no processorders row yet)
+                        orderId: String(order.orderId ?? order.parentOrderId),
+                        // orders.id
+                        parentOrderId: String(order.parentOrderId),
+                        ordType: order.ordType || "Regular",
+                        invoiceNo: order.invoiceNo ? String(order.invoiceNo) : "N/A",
+                        scheduleDate: order.scheduleDate || "N/A",
+                        scheduleTime: order.scheduleTime || "N/A",
+                        delivaryMethod: order.delivaryMethod || "N/A",
+                        fullTotal: `Rs. ${fullTotal}`,
+                        createdAt: order.createdAt || "N/A",
+                        processStatus: order.processStatus || "Pending",
 
-                        let mainPackageId = order.packageId != null ? Number(order.packageId) : null;
-                        let mainPackageName = isSubscription ? (order.packageName || null) : null;
-                        let mainPackagePrice = resolvedPkgPrice;
-                        let addOnCount = 0;
-                        let addOnTotalPrice = 0;
-                        let perOrderPackageTotal = resolvedPkgPrice;
-
-                        const groupPkgs = pkgRowsByParentId[String(order.parentOrderId)] || [];
-                        if (isSubscription && groupPkgs.length > 0) {
-                            let foundMain = false;
-                            let mainPriceAcc = 0;
-
-                            groupPkgs.forEach((p) => {
-                                const qty = parseInt(p.qty, 10) || 1;
-                                const unitPrice = resolveSubscriptionPackagePrice(p, {
-                                    validityPeriod: order.validityPeriod,
-                                    ordType: order.ordType,
-                                    scheduleType: order.scheduleType,
-                                });
-                                const lineTotal = round2((unitPrice != null ? unitPrice : 0) * qty);
-                                const isAddon =
-                                    String(p.useOfPack || "").trim().toLowerCase() === "add-on";
-
-                                if (isAddon) {
-                                    addOnCount += qty;
-                                    addOnTotalPrice = round2(addOnTotalPrice + lineTotal);
-                                } else {
-                                    if (!foundMain) {
-                                        foundMain = true;
-                                        mainPackageId = p.packageId != null ? Number(p.packageId) : mainPackageId;
-                                        mainPackageName = p.packageName || mainPackageName;
-                                    }
-                                    mainPriceAcc = round2(mainPriceAcc + lineTotal);
-                                }
-                            });
-
-                            if (foundMain) {
-                                mainPackagePrice = mainPriceAcc;
-                            }
-                            perOrderPackageTotal = round2((mainPackagePrice || 0) + addOnTotalPrice);
-                        }
-
-                        return {
-                            // processorders.id (falls back to orders.id if no processorders row yet)
-                            orderId: String(order.orderId ?? order.parentOrderId),
-                            // orders.id
-                            parentOrderId: String(order.parentOrderId),
-                            ordType: order.ordType || "Regular",
-                            invoiceNo: order.invoiceNo ? String(order.invoiceNo) : "N/A",
-                            scheduleDate: order.scheduleDate || "N/A",
-                            scheduleTime: order.scheduleTime || "N/A",
-                            delivaryMethod: order.delivaryMethod || "N/A",
-                            fullTotal: `Rs. ${fullTotal}`,
-                            createdAt: order.createdAt || "N/A",
-                            processStatus: order.processStatus || "Pending",
-
-                            // ---- subscription info ----
-                            scheduleType: order.scheduleType || "One Time",
-                            subscriptionType, // "One Time" | "Recurring" | "Package"
-                            groupStatus: isSubscription ? order.grpStatus || "Active" : null,
-                            validityPeriod: order.validityPeriod
-                                ? parseInt(order.validityPeriod, 10)
+                        // ---- subscription info ----
+                        scheduleType: order.scheduleType || "One Time",
+                        subscriptionType, // "One Time" | "Recurring" | "Package"
+                        groupStatus: isSubscription ? order.grpStatus || "Active" : null,
+                        validityPeriod: order.validityPeriod
+                            ? parseInt(order.validityPeriod, 10)
+                            : null,
+                        plan: isSubscription
+                            ? buildPlanLabel(subscriptionType, order.validityPeriod)
+                            : null,
+                        selectedDays: isSubscription
+                            ? parseSelectedDays(order.selectedDays)
+                            : [],
+                        ordersUntil: order.lastSheduleDate || null,
+                        remainOrdCount:
+                            order.remainOrdCount != null
+                                ? parseInt(order.remainOrdCount, 10)
                                 : null,
-                            plan: isSubscription
-                                ? buildPlanLabel(subscriptionType, order.validityPeriod)
+                        packageId: order.packageId != null ? Number(order.packageId) : null,
+                        packageName: isSubscription ? (order.packageName || null) : null,
+                        packagePrice:
+                            resolvedPkgPrice != null
+                                ? resolvedPkgPrice.toFixed(2)
                                 : null,
-                            selectedDays: isSubscription
-                                ? parseSelectedDays(order.selectedDays)
-                                : [],
-                            ordersUntil: order.lastSheduleDate || null,
-                            remainOrdCount:
-                                order.remainOrdCount != null
-                                    ? parseInt(order.remainOrdCount, 10)
-                                    : null,
-                            packageId: mainPackageId,
-                            packageName: mainPackageName,
-                            packagePrice:
-                                mainPackagePrice != null
-                                    ? mainPackagePrice.toFixed(2)
-                                    : null,
-                            perOrderPackageTotal:
-                                isSubscription && perOrderPackageTotal != null
-                                    ? perOrderPackageTotal.toFixed(2)
-                                    : null,
-                            addOnCount: isSubscription ? addOnCount : 0,
-                            addOnTotalPrice: isSubscription
-                                ? addOnTotalPrice.toFixed(2)
-                                : "0.00",
-                        };
-                    });
-
-                    resolve(normalizedOrders);
-                };
-
-                if (subParentIds.length === 0) {
-                    return buildNormalizedOrders({});
-                }
-
-                const subPkgQuery = `
-                    SELECT
-                        po.orderId AS parentOrderId,
-                        op.packageId,
-                        COALESCE(op.qty, 1) AS qty,
-                        mp.displayName AS packageName,
-                        mp.useOfPack AS useOfPack,
-                        mp.packageFee AS packageFee,
-                        mp.quarterlyPrice AS quarterlyPrice,
-                        mp.halfYearPrice AS halfYearPrice,
-                        mp.annualPrice AS annualPrice
-                    FROM orderpackage op
-                    JOIN processorders po ON op.orderId = po.id
-                    JOIN marketplacepackages mp ON mp.id = op.packageId
-                    WHERE po.id IN (
-                        SELECT MIN(p2.id)
-                        FROM processorders p2
-                        JOIN orderpackage op2 ON op2.orderId = p2.id
-                        WHERE p2.orderId IN (?)
-                        GROUP BY p2.orderId
-                    )
-                    ORDER BY CASE WHEN mp.useOfPack = 'Add-on' THEN 1 ELSE 0 END, op.id ASC
-                `;
-
-                db.collectionofficer.query(subPkgQuery, [subParentIds], (pkgErr, pkgRows) => {
-                    if (pkgErr) {
-                        console.warn("⚠️ [getRetailOrderHistoryDao] subPkgQuery error:", pkgErr.message);
-                        return buildNormalizedOrders({});
-                    }
-                    const byParent = {};
-                    (pkgRows || []).forEach((row) => {
-                        const key = String(row.parentOrderId);
-                        if (!byParent[key]) byParent[key] = [];
-                        byParent[key].push(row);
-                    });
-                    buildNormalizedOrders(byParent);
+                    };
                 });
+
+                resolve(normalizedOrders);
             } catch (e) {
                 reject("Error processing order history: " + e);
             }
@@ -2332,7 +2219,6 @@ exports.getOrderPackageDetailsDao = async (orderId) => {
                 op.qty AS packageQty,
                 op.packingStatus,
                 mp.displayName,
-                mp.useOfPack AS useOfPack,
                 mp.image AS packageImage,
                 mp.packageFee AS packageFee,
                 mp.quarterlyPrice AS quarterlyPrice,
@@ -2346,7 +2232,7 @@ exports.getOrderPackageDetailsDao = async (orderId) => {
               FROM orderpackage op
               JOIN marketplacepackages mp ON op.packageId = mp.id
               WHERE op.orderId = ?
-              ORDER BY CASE WHEN mp.useOfPack = 'Add-on' THEN 1 ELSE 0 END, op.id ASC
+              ORDER BY op.id
             `;
 
                 db.collectionofficer.query(
@@ -2500,15 +2386,11 @@ function buildPackageList(packRows, itemsByPackId) {
     packRows.forEach((pack) => {
         const qty = parseInt(pack.packageQty || 1);
         const priceVal = parseFloat(pack.productPrice || 0);
-        const isAddon =
-            String(pack.useOfPack || "").trim().toLowerCase() === "add-on";
         for (let i = 0; i < qty; i++) {
             packages.push({
                 orderPackageId: pack.orderPackageId,
                 packageId: pack.packageId,
                 displayName: pack.displayName,
-                useOfPack: isAddon ? "Add-on" : "Main",
-                isAddon,
                 packageImage: pack.packageImage,
                 productPrice: `Rs. ${priceVal.toFixed(2)}`,
                 priceNum: priceVal,
@@ -4035,8 +3917,60 @@ async function getLatestScheduleDateForUser(userId) {
     return null;
 }
 
+async function checkConfirmedSubscriptionOnDateDao(userId, scheduleDate) {
+    const promiseDb = db.collectionofficer.promise();
+    const dateStr = formatDateYmd(scheduleDate);
+    if (!userId || !dateStr) {
+        return {
+            hasConfirmedSubscription: false,
+            orderId: null,
+            processOrderId: null,
+            sheduleDate: dateStr || null,
+        };
+    }
+
+    const [rows] = await promiseDb.query(
+        `
+        SELECT
+            o.id AS orderId,
+            po.id AS processOrderId,
+            DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') AS sheduleDate,
+            o.ordType,
+            po.status,
+            po.isConfirmed
+        FROM collection_officer.processorders po
+        INNER JOIN collection_officer.orders o ON o.id = po.orderId
+        WHERE o.userId = ?
+          AND LOWER(TRIM(COALESCE(o.ordType, ''))) IN ('subscription', 'subscribtion', 'subcription')
+          AND po.status = 'Ordered'
+          AND COALESCE(po.isConfirmed, 0) = 1
+          AND DATE(po.sheduleDate) = DATE(?)
+        ORDER BY po.id DESC
+        LIMIT 1
+        `,
+        [userId, dateStr],
+    );
+
+    if (!rows || rows.length === 0) {
+        return {
+            hasConfirmedSubscription: false,
+            orderId: null,
+            processOrderId: null,
+            sheduleDate: dateStr,
+        };
+    }
+
+    return {
+        hasConfirmedSubscription: true,
+        orderId: rows[0].orderId,
+        processOrderId: rows[0].processOrderId,
+        sheduleDate: rows[0].sheduleDate || dateStr,
+    };
+}
+
 exports.getOrdersForSheduleDate = getOrdersForSheduleDate;
 exports.getLatestScheduleDateForUser = getLatestScheduleDateForUser;
+exports.checkConfirmedSubscriptionOnDateDao = checkConfirmedSubscriptionOnDateDao;
 
 const POPUP_ORDER_STATUS = "Ready to Confirm";
 
@@ -4428,63 +4362,29 @@ exports.getRecurringOrderDetailsDao = async (parentOrderId, userId) => {
                 `SELECT
                     mp.id AS packageId,
                     mp.displayName AS packageName,
-                    mp.useOfPack AS useOfPack,
-                    COALESCE(op.qty, 1) AS qty,
                     mp.packageFee AS packageFee,
                     mp.quarterlyPrice AS quarterlyPrice,
                     mp.halfYearPrice AS halfYearPrice,
                     mp.annualPrice AS annualPrice
-                 FROM orderpackage op
+                 FROM processorders po
+                 JOIN orderpackage op ON op.orderId = po.id
                  JOIN marketplacepackages mp ON mp.id = op.packageId
-                 WHERE op.orderId = (
-                     SELECT p2.id
-                     FROM processorders p2
-                     JOIN orderpackage op2 ON op2.orderId = p2.id
-                     WHERE p2.orderId = ?
-                     ORDER BY p2.id ASC
-                     LIMIT 1
-                 )
-                 ORDER BY CASE WHEN mp.useOfPack = 'Add-on' THEN 1 ELSE 0 END, op.id ASC`,
+                 WHERE po.orderId = ?
+                 ORDER BY po.id ASC, op.id ASC
+                 LIMIT 1`,
                 [parentOrderId],
             )
             : Promise.resolve([[]]),
     ]);
 
-    const subscribedPackages = (packageRows || []).map((p) => {
-        const qty = parseInt(p.qty, 10) || 1;
-        const unitPrice = resolveSubscriptionPackagePrice(p, {
+    const pkg = packageRows && packageRows[0] ? packageRows[0] : null;
+    const resolvedPackagePrice = pkg
+        ? resolveSubscriptionPackagePrice(pkg, {
             validityPeriod: head.validityPeriod,
             ordType: head.ordType,
             scheduleType: head.scheduleType,
-        });
-        const safeUnitPrice = unitPrice != null ? unitPrice : 0;
-        const isAddon =
-            String(p.useOfPack || "").trim().toLowerCase() === "add-on";
-
-        return {
-            packageId: p.packageId != null ? Number(p.packageId) : null,
-            packageName: p.packageName || null,
-            useOfPack: isAddon ? "Add-on" : "Main",
-            isAddon,
-            qty,
-            price: safeUnitPrice,
-            totalPrice: round2(safeUnitPrice * qty),
-        };
-    });
-
-    const mainPkg =
-        subscribedPackages.find((p) => !p.isAddon) ||
-        subscribedPackages[0] ||
-        null;
-    const perOrderTotal =
-        subscribedPackages.length > 0
-            ? round2(
-                  subscribedPackages.reduce(
-                      (sum, p) => sum + (Number(p.totalPrice) || 0),
-                      0,
-                  ),
-              )
-            : null;
+        })
+        : null;
 
     return {
         parentOrderId: String(head.parentOrderId),
@@ -4504,11 +4404,9 @@ exports.getRecurringOrderDetailsDao = async (parentOrderId, userId) => {
             head.allocatedAmount != null ? parseFloat(head.allocatedAmount) : null,
         usedAllocated:
             head.usedallocated != null ? parseFloat(head.usedallocated) : null,
-        packageId: mainPkg ? mainPkg.packageId : null,
-        packageName: mainPkg ? mainPkg.packageName : null,
-        packagePrice: mainPkg ? mainPkg.price : null,
-        perOrderTotal,
-        subscribedPackages,
+        packageId: pkg && pkg.packageId != null ? Number(pkg.packageId) : null,
+        packageName: pkg ? pkg.packageName : null,
+        packagePrice: resolvedPackagePrice,
         orders: (invoiceRows || []).map((r) => ({
             orderId: String(r.orderId),
             invoiceNo: r.invoiceNo ? String(r.invoiceNo) : "N/A",
@@ -4519,3 +4417,4 @@ exports.getRecurringOrderDetailsDao = async (parentOrderId, userId) => {
         })),
     };
 };
+
