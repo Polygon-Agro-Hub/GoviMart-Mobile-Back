@@ -315,7 +315,17 @@ exports.cancelPackageOrder = asyncHandler(async (req, res) => {
 exports.confirmOrderWithLivePrices = asyncHandler(async (req, res) => {
     // Open to both Retail and Wholesale users – no ensureRetailUser check here.
     const userId = getUserId(req);
-    const { orderId, processOrderId, sheduleDate = null, newTotal, isPaid = null, amount = null, moneyPaid = null } = req.body;
+    const {
+        orderId,
+        processOrderId,
+        sheduleDate = null,
+        newTotal,
+        isPaid = null,
+        amount = null,
+        moneyPaid = null,
+        deliveryCharge = null,
+        deliveryFee = null,
+    } = req.body;
 
     if (!orderId && !processOrderId) {
         return res.status(400).json({
@@ -332,6 +342,10 @@ exports.confirmOrderWithLivePrices = asyncHandler(async (req, res) => {
             userId,
             newTotal: amount || moneyPaid || newTotal,
             isPaid,
+            deliveryCharge:
+                deliveryCharge !== null && deliveryCharge !== undefined
+                    ? deliveryCharge
+                    : deliveryFee,
         });
 
         // "Order confirmed" SMS: sent ONLY here, right after the customer accepts

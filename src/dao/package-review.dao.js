@@ -1901,6 +1901,7 @@ exports.confirmOrderWithLivePricesDao = async ({
     userId,
     newTotal = null,
     isPaid = null,
+    deliveryCharge: reqDeliveryCharge = null,
 }) => {
     // lazy require avoids any circular-dependency problem between the two DAOs
     const orderDao = require("./order.dao");
@@ -1944,7 +1945,7 @@ exports.confirmOrderWithLivePricesDao = async ({
                         po.total AS oldTotal, po.fullTotal AS oldFullTotal, po.discount AS oldDiscount,
                         po.deliveryCharge, po.curDlvrCharge,
                         po.isCoupon, po.couponType, po.couponValue,
-                        o.ordType, o.isPackage, o.isFinalizeImdt, o.userId
+                        o.ordType, o.isPackage, o.isFinalizeImdt, o.userId, o.delivaryMethod
                  FROM processorders po
                  INNER JOIN orders o ON o.id = po.orderId
                  WHERE po.orderId = ?
@@ -2060,7 +2061,7 @@ exports.confirmOrderWithLivePricesDao = async ({
                         po.total AS oldTotal, po.fullTotal AS oldFullTotal, po.discount AS oldDiscount,
                         po.deliveryCharge, po.curDlvrCharge,
                         po.isCoupon, po.couponType, po.couponValue,
-                        o.ordType, o.isPackage, o.isFinalizeImdt, o.userId
+                        o.ordType, o.isPackage, o.isFinalizeImdt, o.userId, o.delivaryMethod
                  FROM processorders po
                  INNER JOIN orders o ON o.id = po.orderId
                  WHERE ${processOrderId ? "po.id = ?" : "po.orderId = ?"}
@@ -2156,13 +2157,43 @@ exports.confirmOrderWithLivePricesDao = async ({
             Number(po.isCoupon) === 1 &&
             couponTypeLower.includes("free") &&
             couponTypeLower.includes("deliv");
+
+        let hasSameDaySubscriptionFreeDelivery = false;
+        const isDeliveryMethod =
+            String(po.delivaryMethod || "").trim().toUpperCase() === "DELIVERY";
+        if (!isSubscriptionOrder && isDeliveryMethod && po.sheduleDate && po.userId) {
+            const subMatchRows = await q(
+                connection,
+                `SELECT po2.id
+                 FROM processorders po2
+                 INNER JOIN orders o2 ON o2.id = po2.orderId
+                 WHERE o2.userId = ?
+                   AND LOWER(TRIM(COALESCE(o2.ordType, ''))) IN ('subcription', 'subscription')
+                   AND LOWER(TRIM(COALESCE(po2.status, ''))) = 'ordered'
+                   AND COALESCE(po2.isConfirmed, 0) = 1
+                   AND DATE_FORMAT(po2.sheduleDate, '%Y-%m-%d') = DATE_FORMAT(?, '%Y-%m-%d')
+                 LIMIT 1`,
+                [po.userId, po.sheduleDate],
+            );
+            hasSameDaySubscriptionFreeDelivery =
+                Array.isArray(subMatchRows) && subMatchRows.length > 0;
+        }
+
         const rawDeliveryCharge =
             po.curDlvrCharge != null && po.curDlvrCharge !== ""
                 ? po.curDlvrCharge
                 : po.deliveryCharge;
-        const deliveryCharge = isFreeDeliveryCoupon
-            ? 0
-            : round2(parseFloat(rawDeliveryCharge) || 0);
+        const requestedZeroDelivery =
+            reqDeliveryCharge !== null &&
+            reqDeliveryCharge !== undefined &&
+            Number(reqDeliveryCharge) === 0;
+        const waiveDeliveryForSameDaySub =
+            hasSameDaySubscriptionFreeDelivery &&
+            (requestedZeroDelivery || reqDeliveryCharge == null);
+        const deliveryCharge =
+            isFreeDeliveryCoupon || waiveDeliveryForSameDaySub
+                ? 0
+                : round2(parseFloat(rawDeliveryCharge) || 0);
         const couponValue =
             Number(po.isCoupon) === 1 && !isFreeDeliveryCoupon
                 ? round2(parseFloat(po.couponValue) || 0)
@@ -2225,11 +2256,15 @@ exports.confirmOrderWithLivePricesDao = async ({
 
             const syncedCreditPaid = round2(Math.min(oldCreditPaid, newFullTotal));
             const syncedMoneyPaid = round2(Math.max(0, newFullTotal - syncedCreditPaid));
+            const syncDeliveryResetSql = waiveDeliveryForSameDaySub
+                ? ", deliveryCharge = 0, curDlvrCharge = 0"
+                : "";
             await q(
                 connection,
                 `UPDATE processorders
                  SET total = ?, fullTotal = ?, discount = ?,
                      isPaid = 1, amount = ?, creditPaid = ?, moneyPaid = ?
+                     ${syncDeliveryResetSql}
                      ${syncedMoneyPaid > 0 ? ", paymentMethod = 'Card'" : ""}
                  WHERE id = ?`,
                 [
@@ -2326,10 +2361,14 @@ exports.confirmOrderWithLivePricesDao = async ({
         }
 
         // 6. Update processorders + confirm
+        const deliveryResetSql = waiveDeliveryForSameDaySub
+            ? `, deliveryCharge = 0, curDlvrCharge = 0`
+            : "";
         await q(
             connection,
             `UPDATE processorders
              SET total = ?, fullTotal = ?, discount = ?, isConfirmed = 1
+                 ${deliveryResetSql}
                  ${paymentSql}
              WHERE id = ?`,
             [newOrderTotal, newFullTotal, newDiscount, ...paymentParams, poId],
