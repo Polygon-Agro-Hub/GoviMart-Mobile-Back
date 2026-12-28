@@ -185,17 +185,21 @@ const resolveSubscriptionPackagePrice = (
     if (!pkg) return null;
     const subscriptionType = resolveSubscriptionType(scheduleType, validityPeriod, ordType);
     const vp = parseInt(validityPeriod, 10);
+    const isAddon =
+        String(pkg.useOfPack || "").trim().toLowerCase() === "add-on";
 
-    if (subscriptionType === "Package") {
+    if (subscriptionType === "Package" && !isAddon) {
         let tierPrice = null;
         if (vp === 12 || vp === 13) tierPrice = pkg.quarterlyPrice;
         else if (vp === 26) tierPrice = pkg.halfYearPrice;
         else if (vp === 52) tierPrice = pkg.annualPrice;
         else tierPrice = pkg.packageFee;
 
-        if (tierPrice == null || tierPrice === "") return null;
-        const parsed = parseFloat(tierPrice);
-        return Number.isNaN(parsed) ? null : parsed;
+        const parsed =
+            tierPrice != null && tierPrice !== "" ? parseFloat(tierPrice) : NaN;
+        if (!Number.isNaN(parsed) && parsed > 0) {
+            return parsed;
+        }
     }
 
     if (pkg.packageFee == null || pkg.packageFee === "") return null;
@@ -1875,6 +1879,7 @@ exports.getRetailOrderHistoryDao = async (userId) => {
                 os.usedallocated AS usedallocated,
                 mp.id AS packageId,
                 mp.displayName AS packageName,
+                mp.useOfPack AS useOfPack,
                 mp.packageFee AS packageFee,
                 mp.quarterlyPrice AS quarterlyPrice,
                 mp.halfYearPrice AS halfYearPrice,
@@ -2105,7 +2110,7 @@ exports.getRetailOrderByIdDao = async (
         p.creditPaid,
         p.moneyPaid,
         p.curDlvrCharge,
-        p.sheduleDate,
+        DATE_FORMAT(p.sheduleDate, '%Y-%m-%d') AS sheduleDate,
         p.packTime,
         p.outDlvrDate,
         CASE
@@ -2199,7 +2204,23 @@ exports.getRetailOrderByIdDao = async (
                         return Promise.resolve(finalOrder);
                     }
 
-                    const subMatchSql = `
+                    const subMatchSql = finalOrder.processOrderId
+                        ? `
+                        SELECT
+                            po.id AS subProcessOrderId,
+                            o.id AS subOrderId,
+                            DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') AS sheduleDate
+                        FROM processorders po
+                        INNER JOIN orders o ON o.id = po.orderId
+                        INNER JOIN processorders cur ON cur.id = ?
+                        WHERE o.userId = ?
+                          AND LOWER(TRIM(COALESCE(o.ordType, ''))) IN ('subcription', 'subscription')
+                          AND LOWER(TRIM(COALESCE(po.status, ''))) = 'ordered'
+                          AND COALESCE(po.isConfirmed, 0) = 1
+                          AND DATE(po.sheduleDate) = DATE(cur.sheduleDate)
+                        LIMIT 1
+                    `
+                        : `
                         SELECT
                             po.id AS subProcessOrderId,
                             o.id AS subOrderId,
@@ -2213,11 +2234,14 @@ exports.getRetailOrderByIdDao = async (
                           AND DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') = DATE_FORMAT(?, '%Y-%m-%d')
                         LIMIT 1
                     `;
+                    const subMatchParams = finalOrder.processOrderId
+                        ? [finalOrder.processOrderId, userId]
+                        : [userId, schedRaw];
 
                     return new Promise((res) => {
                         db.collectionofficer.query(
                             subMatchSql,
-                            [userId, schedRaw],
+                            subMatchParams,
                             (subErr, subRows) => {
                                 if (!subErr && subRows && subRows.length > 0) {
                                     finalOrder.hasSameDaySubscriptionFreeDelivery = true;
@@ -3276,6 +3300,7 @@ exports.getInvoiceByOrderIdDao = (
                     op.id,
                     mp.id AS packageId,
                     mp.displayName AS name,
+                    mp.useOfPack AS useOfPack,
                     mp.productPrice,
                     mp.packingFee,
                     mp.serviceFee,
