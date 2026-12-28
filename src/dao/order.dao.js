@@ -2186,9 +2186,58 @@ exports.getRetailOrderByIdDao = async (
                     order.returnReason = order.returnNote;
                 }
 
-                // Attach hold history and then resolve
+                // Attach hold history + same-day confirmed subscription check, then resolve
+                const checkSameDaySubscription = (finalOrder) => {
+                    const isSub = isSubscriptionOrdType(finalOrder.ordType);
+                    const isDelivery =
+                        String(finalOrder.deliveryType || "").toUpperCase() === "DELIVERY";
+                    const schedRaw = finalOrder.sheduleDate || finalOrder.scheduleDate;
+
+                    if (isSub || !isDelivery || !schedRaw) {
+                        finalOrder.hasSameDaySubscriptionFreeDelivery = false;
+                        finalOrder.matchedSubscriptionDate = null;
+                        return Promise.resolve(finalOrder);
+                    }
+
+                    const subMatchSql = `
+                        SELECT
+                            po.id AS subProcessOrderId,
+                            o.id AS subOrderId,
+                            DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') AS sheduleDate
+                        FROM processorders po
+                        INNER JOIN orders o ON o.id = po.orderId
+                        WHERE o.userId = ?
+                          AND LOWER(TRIM(COALESCE(o.ordType, ''))) IN ('subcription', 'subscription')
+                          AND LOWER(TRIM(COALESCE(po.status, ''))) = 'ordered'
+                          AND COALESCE(po.isConfirmed, 0) = 1
+                          AND DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') = DATE_FORMAT(?, '%Y-%m-%d')
+                        LIMIT 1
+                    `;
+
+                    return new Promise((res) => {
+                        db.collectionofficer.query(
+                            subMatchSql,
+                            [userId, schedRaw],
+                            (subErr, subRows) => {
+                                if (!subErr && subRows && subRows.length > 0) {
+                                    finalOrder.hasSameDaySubscriptionFreeDelivery = true;
+                                    finalOrder.matchedSubscriptionDate =
+                                        subRows[0].sheduleDate || null;
+                                } else {
+                                    finalOrder.hasSameDaySubscriptionFreeDelivery = false;
+                                    finalOrder.matchedSubscriptionDate = null;
+                                }
+                                res(finalOrder);
+                            },
+                        );
+                    });
+                };
+
                 const resolveWithHolds = (finalOrder) => {
-                    fetchHoldHistory(finalOrder.driverOrderId).then((holdHistory) => {
+                    Promise.all([
+                        fetchHoldHistory(finalOrder.driverOrderId),
+                        checkSameDaySubscription(finalOrder),
+                    ]).then(([holdHistory]) => {
                         finalOrder.holdHistory = holdHistory;
                         resolve(finalOrder);
                     });
