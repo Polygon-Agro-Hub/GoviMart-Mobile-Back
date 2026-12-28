@@ -1025,8 +1025,16 @@ exports.createOrder = asyncHandler(async (req, res) => {
         ? parseScheduleDate(checkoutDetails.earliestDeliveryDate)
         : null;
     if (!earliestDateObj) {
-        earliestDateObj = new Date();
-        earliestDateObj.setDate(earliestDateObj.getDate() + 3);
+        const nowColombo = dayjs().tz(TZ);
+        const isWholesaleBuyer = String(buyerType || "").toLowerCase().includes("wholesale");
+        const isAfterCutoff = nowColombo.hour() >= 18;
+        const baseGapDays = isWholesaleBuyer || !hasPackages ? 2 : 3;
+        const extraGapDays = isAfterCutoff ? baseGapDays + 1 : baseGapDays;
+        earliestDateObj = new Date(
+            nowColombo.year(),
+            nowColombo.month(),
+            nowColombo.date() + extraGapDays,
+        );
     }
     const earliestDateStr = toDateStr(earliestDateObj);
 
@@ -1807,8 +1815,10 @@ exports.getOrdersForSheduleDateEndpoint = asyncHandler(async (req, res) => {
     const isWholesale =
         String(buyerType || "").trim().toLowerCase() === "wholesale";
 
-    const alaCarteGap = 2;
-    const packageGap = isWholesale ? 2 : 3;
+    const nowColombo = dayjs().tz(TZ);
+    const isAfterCutoff = nowColombo.hour() >= 18;
+    const alaCarteGap = isAfterCutoff ? 3 : 2;
+    const packageGap = (isWholesale ? 2 : 3) + (isAfterCutoff ? 1 : 0);
 
     // The client date is ignored unless exact=1 is sent
     const explicitDate = req.query.sheduleDate || req.params.sheduleDate;
