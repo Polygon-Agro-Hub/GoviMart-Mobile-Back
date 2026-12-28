@@ -303,13 +303,12 @@ exports.getAddOnsForPackagesDao = (mainPackageIds) => {
       const itemPlaceholders = addOnIds.map(() => "?").join(", ");
       const itemsSql = `
         SELECT
-          dp.packageId,
+          pd.packageId,
           pt.typeName AS name,
           pd.qty AS count
         FROM packagedetails pd
-        INNER JOIN definepackage dp ON pd.definePackageId = dp.id
         INNER JOIN producttypes pt ON pt.id = pd.productTypeId
-        WHERE dp.packageId IN (${itemPlaceholders})
+        WHERE pd.packageId IN (${itemPlaceholders})
         ORDER BY pd.id ASC
       `;
 
