@@ -2167,13 +2167,14 @@ exports.confirmOrderWithLivePricesDao = async ({
                 `SELECT po2.id
                  FROM processorders po2
                  INNER JOIN orders o2 ON o2.id = po2.orderId
+                 INNER JOIN processorders cur ON cur.id = ?
                  WHERE o2.userId = ?
                    AND LOWER(TRIM(COALESCE(o2.ordType, ''))) IN ('subcription', 'subscription')
                    AND LOWER(TRIM(COALESCE(po2.status, ''))) = 'ordered'
                    AND COALESCE(po2.isConfirmed, 0) = 1
-                   AND DATE_FORMAT(po2.sheduleDate, '%Y-%m-%d') = DATE_FORMAT(?, '%Y-%m-%d')
+                   AND DATE(po2.sheduleDate) = DATE(cur.sheduleDate)
                  LIMIT 1`,
-                [po.userId, po.sheduleDate],
+                [poId, po.userId],
             );
             hasSameDaySubscriptionFreeDelivery =
                 Array.isArray(subMatchRows) && subMatchRows.length > 0;
