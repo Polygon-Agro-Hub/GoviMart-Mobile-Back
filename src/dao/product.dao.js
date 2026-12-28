@@ -122,7 +122,9 @@ exports.getAllProductDao = (search) => {
         FROM marketplacepackages mp
         LEFT JOIN definepackage dp ON mp.id = dp.packageId
         WHERE mp.status = 'Enabled' 
-        AND mp.isValid = 1 AND dp.id IS NOT NULL
+        AND mp.isValid = 1
+        AND mp.useOfPack = 'Main'
+        AND dp.id IS NOT NULL
         `;
 
     const params = [];
@@ -246,6 +248,109 @@ exports.getPackageDetailsByIdDao = (packageId) => {
       } else {
         resolve(results[0] || null);
       }
+    });
+  });
+};
+
+/**
+ * Given an array of main package IDs, returns a map:
+ *   { [mainId]: [{ id, name, price, description, image, packageType, endDate, totalItems, items }] }
+ * Only returns Add-on packages that are Enabled, isValid = 1, and useOfPack = 'Add-on'.
+ */
+exports.getAddOnsForPackagesDao = (mainPackageIds) => {
+  return new Promise((resolve, reject) => {
+    const cleanIds = [
+      ...new Set(
+        (Array.isArray(mainPackageIds) ? mainPackageIds : [])
+          .map((id) => Number(id))
+          .filter((id) => Number.isInteger(id) && id > 0),
+      ),
+    ];
+
+    if (cleanIds.length === 0) {
+      return resolve({});
+    }
+
+    const placeholders = cleanIds.map(() => "?").join(", ");
+    const addOnSql = `
+      SELECT
+        pa.mainId,
+        mp.id,
+        mp.displayName AS name,
+        mp.image,
+        mp.description,
+        COALESCE(mp.packageFee, 0) AS price,
+        mp.packageType,
+        DATE_FORMAT(mp.endDate, '%Y-%m-%d') AS endDate
+      FROM packageaddon pa
+      INNER JOIN marketplacepackages mp ON mp.id = pa.subId
+      WHERE pa.mainId IN (${placeholders})
+        AND mp.status = 'Enabled'
+        AND mp.isValid = 1
+        AND mp.useOfPack = 'Add-on'
+      ORDER BY pa.id ASC, mp.displayName ASC
+    `;
+
+    db.collectionofficer.query(addOnSql, cleanIds, (err, addOnRows) => {
+      if (err) return reject(err);
+      if (!addOnRows || addOnRows.length === 0) {
+        return resolve({});
+      }
+
+      const addOnIds = [
+        ...new Set(addOnRows.map((row) => Number(row.id)).filter(Boolean)),
+      ];
+      const itemPlaceholders = addOnIds.map(() => "?").join(", ");
+      const itemsSql = `
+        SELECT
+          dp.packageId,
+          pt.typeName AS name,
+          pd.qty AS count
+        FROM packagedetails pd
+        INNER JOIN definepackage dp ON pd.definePackageId = dp.id
+        INNER JOIN producttypes pt ON pt.id = pd.productTypeId
+        WHERE dp.packageId IN (${itemPlaceholders})
+        ORDER BY pd.id ASC
+      `;
+
+      db.collectionofficer.query(itemsSql, addOnIds, (itemErr, itemRows) => {
+        if (itemErr) return reject(itemErr);
+
+        const itemsByPkg = {};
+        for (const item of itemRows || []) {
+          const pkgId = Number(item.packageId);
+          if (!itemsByPkg[pkgId]) itemsByPkg[pkgId] = [];
+          itemsByPkg[pkgId].push({
+            name: item.name,
+            count: Number(item.count) || 1,
+          });
+        }
+
+        const result = {};
+        for (const row of addOnRows) {
+          const mainId = Number(row.mainId);
+          const subId = Number(row.id);
+          const items = itemsByPkg[subId] || [];
+          const totalItems = items.reduce((sum, it) => sum + (it.count || 0), 0);
+
+          if (!result[mainId]) result[mainId] = [];
+          if (result[mainId].some((existing) => existing.id === subId)) continue;
+
+          result[mainId].push({
+            id: subId,
+            name: row.name,
+            price: Number(row.price) || 0,
+            description: row.description || "",
+            image: row.image || null,
+            packageType: row.packageType || null,
+            endDate: row.endDate || null,
+            totalItems: totalItems || 1,
+            items,
+          });
+        }
+
+        resolve(result);
+      });
     });
   });
 };

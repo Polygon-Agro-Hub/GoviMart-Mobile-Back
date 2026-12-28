@@ -4035,8 +4035,60 @@ async function getLatestScheduleDateForUser(userId) {
     return null;
 }
 
+async function checkConfirmedSubscriptionOnDateDao(userId, scheduleDate) {
+    const promiseDb = db.collectionofficer.promise();
+    const dateStr = formatDateYmd(scheduleDate);
+    if (!userId || !dateStr) {
+        return {
+            hasConfirmedSubscription: false,
+            orderId: null,
+            processOrderId: null,
+            sheduleDate: dateStr || null,
+        };
+    }
+
+    const [rows] = await promiseDb.query(
+        `
+        SELECT
+            o.id AS orderId,
+            po.id AS processOrderId,
+            DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') AS sheduleDate,
+            o.ordType,
+            po.status,
+            po.isConfirmed
+        FROM collection_officer.processorders po
+        INNER JOIN collection_officer.orders o ON o.id = po.orderId
+        WHERE o.userId = ?
+          AND LOWER(TRIM(COALESCE(o.ordType, ''))) IN ('subscription', 'subscribtion', 'subcription')
+          AND po.status = 'Ordered'
+          AND COALESCE(po.isConfirmed, 0) = 1
+          AND DATE(po.sheduleDate) = DATE(?)
+        ORDER BY po.id DESC
+        LIMIT 1
+        `,
+        [userId, dateStr],
+    );
+
+    if (!rows || rows.length === 0) {
+        return {
+            hasConfirmedSubscription: false,
+            orderId: null,
+            processOrderId: null,
+            sheduleDate: dateStr,
+        };
+    }
+
+    return {
+        hasConfirmedSubscription: true,
+        orderId: rows[0].orderId,
+        processOrderId: rows[0].processOrderId,
+        sheduleDate: rows[0].sheduleDate || dateStr,
+    };
+}
+
 exports.getOrdersForSheduleDate = getOrdersForSheduleDate;
 exports.getLatestScheduleDateForUser = getLatestScheduleDateForUser;
+exports.checkConfirmedSubscriptionOnDateDao = checkConfirmedSubscriptionOnDateDao;
 
 const POPUP_ORDER_STATUS = "Ready to Confirm";
 
