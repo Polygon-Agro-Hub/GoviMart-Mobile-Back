@@ -45,6 +45,12 @@ router.get('/fetch-saved-addresses', authMiddleware, customerEp.getSavedAddresse
 // Get User Account Details with Credit Balance
 router.get("/account-details", authMiddleware, customerEp.getAccountDetails);
 
+router.get(
+  "/subscription-allocations",
+  authMiddleware,
+  customerEp.getSubscriptionAllocations,
+);
+
 // Add User Address
 router.post("/add-address", authMiddleware, customerEp.addAddress);
 

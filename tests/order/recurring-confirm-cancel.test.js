@@ -1110,7 +1110,7 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
     expect(out.confirmDate).toBeNull();
   });
 
-  test("cancelSubscriptionDao updates ordersubcriptions grpStatus to Cancelled and sets cancelFee = 2000 inside transaction", async () => {
+  test("cancelSubscriptionDao updates ordersubcriptions grpStatus/cancelFee, updates marketplaceusers.creditBalance, and inserts subcriptiontransaction inside transaction", async () => {
     const queries = [];
     const mockConn = {
       beginTransaction: jest.fn().mockResolvedValue(undefined),
@@ -1121,7 +1121,7 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
         const clean = sql.replace(/\s+/g, " ").trim();
         queries.push({ sql: clean, params });
         if (clean.includes("FROM orders o JOIN ordersubcriptions os")) {
-          return [[{ orderId: 900, grpStatus: "Active" }]];
+          return [[{ orderId: 900, grpStatus: "Active", usedallocated: "5000.00" }]];
         }
         return [{ affectedRows: 1 }];
       }),
@@ -1136,6 +1136,9 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
       status: "Cancelled",
       grpStatus: "Cancelled",
       cancelFee: 2000,
+      usedAllocated: 5000,
+      amount: 3000,
+      refundAmount: 3000,
     });
     expect(mockConn.commit).toHaveBeenCalledTimes(1);
     expect(mockConn.rollback).not.toHaveBeenCalled();
@@ -1143,6 +1146,163 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
     const upd = queries.find((q) => q.sql.startsWith("UPDATE ordersubcriptions"));
     expect(upd).toBeTruthy();
     expect(upd.params).toEqual(["Cancelled", 2000, 900]);
+
+    const userUpd = queries.find((q) => q.sql.startsWith("UPDATE marketplaceusers"));
+    expect(userUpd).toBeTruthy();
+    expect(userUpd.sql).toContain("creditBalance = COALESCE(creditBalance, 0) + ?");
+    expect(userUpd.params).toEqual([3000, 33]);
+
+    const txIns = queries.find((q) => q.sql.startsWith("INSERT INTO subcriptiontransaction"));
+    expect(txIns).toBeTruthy();
+    expect(txIns.params).toEqual([
+      900,
+      "The total amount for the returned, paused and cancelled orders.",
+      3000,
+    ]);
+
+    const lastQuery = queries[queries.length - 1];
+    expect(lastQuery.sql).toBe("UPDATE ordersubcriptions SET usedallocated = 0 WHERE orderId = ?");
+    expect(lastQuery.params).toEqual([900]);
+  });
+
+  test("cancelSubscriptionDao handles usedallocated < cancelFee with exact negative difference", async () => {
+    const queries = [];
+    const mockConn = {
+      beginTransaction: jest.fn().mockResolvedValue(undefined),
+      commit: jest.fn().mockResolvedValue(undefined),
+      rollback: jest.fn().mockResolvedValue(undefined),
+      release: jest.fn(),
+      query: jest.fn(async (sql, params) => {
+        const clean = sql.replace(/\s+/g, " ").trim();
+        queries.push({ sql: clean, params });
+        if (clean.includes("FROM orders o JOIN ordersubcriptions os")) {
+          return [[{ orderId: 902, grpStatus: "Active", usedallocated: "500.00" }]];
+        }
+        return [{ affectedRows: 1 }];
+      }),
+    };
+    db.collectionofficer.promise = jest.fn(() => ({
+      getConnection: jest.fn(async () => mockConn),
+    }));
+
+    const out = await orderDao.cancelSubscriptionDao(902, 33);
+    expect(out.usedAllocated).toBe(500);
+    expect(out.amount).toBe(-1500);
+    expect(out.refundAmount).toBe(-1500);
+
+    const userUpd = queries.find((q) => q.sql.startsWith("UPDATE marketplaceusers"));
+    expect(userUpd.params).toEqual([-1500, 33]);
+
+    const txIns = queries.find((q) => q.sql.startsWith("INSERT INTO subcriptiontransaction"));
+    expect(txIns.params).toEqual([
+      902,
+      "The total amount for the returned, paused and cancelled orders.",
+      -1500,
+    ]);
+
+    const lastQuery = queries[queries.length - 1];
+    expect(lastQuery.sql).toBe("UPDATE ordersubcriptions SET usedallocated = 0 WHERE orderId = ?");
+    expect(lastQuery.params).toEqual([902]);
+  });
+
+  test("cancelOrderBeforeConfirmDao inserts returncanceltransaction when isPaid=1 even if refundCreditAmount=0 (card-only or subscription)", async () => {
+    db.collectionofficer.query.mockImplementation((_sql, _params, cb) => {
+      cb(null, [{ processOrderId: 950, actualOrderId: 480, invNo: "INV-950" }]);
+    });
+
+    const envCard = createFakeTxEnv((sql, _params, cb) => {
+      const clean = sql.replace(/\s+/g, " ").trim();
+      if (clean.includes("FROM processorders po INNER JOIN orders o") && clean.includes("FOR UPDATE")) {
+        return cb(null, [
+          {
+            amount: 485,
+            creditPaid: 0,
+            moneyPaid: 485,
+            paymentMethod: "Card",
+            isPaid: 1,
+            status: "Ordered",
+            isConfirmed: 0,
+            fullTotal: 485,
+            ordType: "Regular",
+          },
+        ]);
+      }
+      if (clean.startsWith("UPDATE processorders")) return cb(null, { affectedRows: 1 });
+      if (clean.startsWith("INSERT INTO returncanceltransaction")) return cb(null, { insertId: 1 });
+      return cb(null, []);
+    });
+
+    const resCard = await packageReviewDao.cancelOrderBeforeConfirmDao({ processOrderId: 950, userId: 77 });
+    expect(resCard.status).toBe("Cancelled");
+    const rctCard = envCard.executed.find((e) => e.sql.startsWith("INSERT INTO returncanceltransaction"));
+    expect(rctCard).toBeTruthy();
+    expect(rctCard.params).toEqual([950, 485, "The customer voluntarily cancelled the order."]);
+
+    // isPaid = 0 should NOT insert into returncanceltransaction
+    db.collectionofficer.query.mockImplementation((_sql, _params, cb) => {
+      cb(null, [{ processOrderId: 951, actualOrderId: 481, invNo: "INV-951" }]);
+    });
+    const envUnpaid = createFakeTxEnv((sql, _params, cb) => {
+      const clean = sql.replace(/\s+/g, " ").trim();
+      if (clean.includes("FROM processorders po INNER JOIN orders o") && clean.includes("FOR UPDATE")) {
+        return cb(null, [
+          {
+            amount: 0,
+            creditPaid: 0,
+            moneyPaid: 0,
+            paymentMethod: "Cash",
+            isPaid: 0,
+            status: "Ordered",
+            isConfirmed: 0,
+            fullTotal: 485,
+            ordType: "Regular",
+          },
+        ]);
+      }
+      if (clean.startsWith("UPDATE processorders")) return cb(null, { affectedRows: 1 });
+      return cb(null, []);
+    });
+
+    const resUnpaid = await packageReviewDao.cancelOrderBeforeConfirmDao({ processOrderId: 951, userId: 77 });
+    expect(resUnpaid.status).toBe("Cancelled");
+    expect(envUnpaid.executed.some((e) => e.sql.startsWith("INSERT INTO returncanceltransaction"))).toBe(false);
+  });
+
+  test("cancelOrderBeforeConfirmDao records returncanceltransaction for Card+Wallet order using full paid amount", async () => {
+    db.collectionofficer.query.mockImplementation((_sql, _params, cb) => {
+      cb(null, [{ processOrderId: 952, actualOrderId: 482, invNo: "INV-952" }]);
+    });
+
+    const envMixed = createFakeTxEnv((sql, _params, cb) => {
+      const clean = sql.replace(/\s+/g, " ").trim();
+      if (clean.includes("FROM processorders po INNER JOIN orders o") && clean.includes("FOR UPDATE")) {
+        return cb(null, [
+          {
+            amount: 300,
+            creditPaid: 100,
+            moneyPaid: 200,
+            paymentMethod: "Card",
+            isPaid: 1,
+            status: "Ordered",
+            isConfirmed: 0,
+            fullTotal: 300,
+            ordType: "Regular",
+          },
+        ]);
+      }
+      if (clean.startsWith("UPDATE processorders")) return cb(null, { affectedRows: 1 });
+      if (clean.startsWith("UPDATE marketplaceusers")) return cb(null, { affectedRows: 1 });
+      if (clean.includes("SELECT creditBalance FROM marketplaceusers")) return cb(null, [{ creditBalance: 100 }]);
+      if (clean.startsWith("INSERT INTO returncanceltransaction")) return cb(null, { insertId: 2 });
+      return cb(null, []);
+    });
+
+    const resMixed = await packageReviewDao.cancelOrderBeforeConfirmDao({ processOrderId: 952, userId: 77 });
+    expect(resMixed.status).toBe("Cancelled");
+    expect(resMixed.refundCreditAmount).toBe(100);
+    const rctMixed = envMixed.executed.find((e) => e.sql.startsWith("INSERT INTO returncanceltransaction"));
+    expect(rctMixed).toBeTruthy();
+    expect(rctMixed.params).toEqual([952, 300, "The customer voluntarily cancelled the order."]);
   });
 
   test("cancelSubscriptionDao rejects already Cancelled or Finished subscription with 409 and rolls back", async () => {
