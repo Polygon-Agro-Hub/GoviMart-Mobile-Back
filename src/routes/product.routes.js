@@ -8,6 +8,7 @@ router.get("/all-product", productEp.getAllProduct);
 router.get("/by-category", productEp.getProductsByCategory);
 
 router.get("/package-details/:packageId", productEp.getPackageDetails);
+router.get("/package-addons/:mainId", productEp.getPackageAddons);
 router.get("/by-product-type/:productTypeId", productEp.getProductsByProductType);
 
 //Get all banners
