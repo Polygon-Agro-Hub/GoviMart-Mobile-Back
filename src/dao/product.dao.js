@@ -229,6 +229,7 @@ exports.getPackageDetailsByIdDao = (packageId) => {
         image,
         description,
         packageType,
+        useOfPack,
         DATE_FORMAT(startDate, '%Y-%m-%d') AS startDate,
         DATE_FORMAT(endDate, '%Y-%m-%d') AS endDate,
         COALESCE(packageFee, 0) AS packageFee,
@@ -244,6 +245,44 @@ exports.getPackageDetailsByIdDao = (packageId) => {
         reject(err);
       } else {
         resolve(results[0] || null);
+      }
+    });
+  });
+};
+
+exports.getPackageAddonsByMainIdDao = (mainId) => {
+  return new Promise((resolve, reject) => {
+    const sql = `
+      SELECT
+        pa.id AS addonId,
+        pa.mainId,
+        pa.subId,
+        mp.id,
+        mp.displayName,
+        mp.image,
+        mp.description,
+        mp.packageType,
+        mp.useOfPack,
+        COALESCE(mp.packageFee, 0) AS packageFee,
+        COALESCE(mp.quarterlyPrice, 0) AS quarterlyPrice,
+        COALESCE(mp.halfYearPrice, 0) AS halfYearPrice,
+        COALESCE(mp.annualPrice, 0) AS annualPrice,
+        (COALESCE(mp.productPrice, 0) + COALESCE(mp.packingFee, 0) + COALESCE(mp.serviceFee, 0)) AS subTotal,
+        DATE_FORMAT(mp.startDate, '%Y-%m-%d') AS startDate,
+        DATE_FORMAT(mp.endDate, '%Y-%m-%d') AS endDate
+      FROM packageaddon pa
+      INNER JOIN marketplacepackages mp ON pa.subId = mp.id
+      WHERE pa.mainId = ?
+        AND mp.status = 'Enabled'
+        AND mp.isValid = 1
+        AND mp.useOfPack = 'Add-on'
+      ORDER BY mp.displayName ASC
+    `;
+    db.collectionofficer.query(sql, [mainId], (err, results) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(results || []);
       }
     });
   });
