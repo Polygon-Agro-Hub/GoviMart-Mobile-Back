@@ -282,3 +282,39 @@ exports.getPackageItemProducts = async (req, res) => {
     });
   }
 };
+
+/**
+ * GET /api/product/package-addons/:mainId
+ * Returns enabled Add-on packages linked to a main package via packageaddon.
+ */
+exports.getPackageAddons = async (req, res) => {
+  try {
+    const { mainId } =
+      await ProductValidate.packageAddonsSchema.validateAsync(req.params);
+
+    const addOns = await ProductDao.getPackageAddonsByMainIdDao(mainId);
+
+    return res.status(200).json({
+      status: true,
+      message: addOns.length
+        ? "Add-on packages fetched successfully."
+        : "No add-on packages found.",
+      mainId: Number(mainId),
+      addOns,
+    });
+  } catch (err) {
+    if (err?.isJoi) {
+      return res.status(400).json({
+        status: false,
+        message: err.details?.[0]?.message || "Invalid mainId parameter.",
+        addOns: [],
+      });
+    }
+    console.error("❌ Error fetching package add-ons:", err);
+    return res.status(500).json({
+      status: false,
+      message: "An error occurred while fetching add-on packages.",
+      addOns: [],
+    });
+  }
+};

@@ -4,6 +4,10 @@ exports.packageDetailsSchema = Joi.object({
   packageId: Joi.number().integer().required(),
 });
 
+exports.packageAddonsSchema = Joi.object({
+  mainId: Joi.number().integer().positive().required(),
+});
+
 exports.packageAddToCartSchema = Joi.object({
   id: Joi.number().positive().required(),
 });
