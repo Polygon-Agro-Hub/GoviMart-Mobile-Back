@@ -74,6 +74,12 @@ describe("Main packages and packageaddon Add-on loading", () => {
     expect(addonSql).toContain("mp.useOfPack = 'Add-on'");
     expect(addonParams).toEqual([534]);
 
+    const [itemsSql, itemsParams] = db.collectionofficer.query.mock.calls[1];
+    expect(itemsSql).toContain("FROM packagedetails pd");
+    expect(itemsSql).toContain("WHERE pd.packageId IN");
+    expect(itemsSql).not.toContain("definePackageId");
+    expect(itemsParams).toEqual([536, 537]);
+
     expect(map[534]).toHaveLength(2);
     expect(map[534][0]).toEqual({
       id: 536,
