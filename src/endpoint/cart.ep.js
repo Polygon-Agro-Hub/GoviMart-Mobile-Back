@@ -46,11 +46,18 @@ exports.getUserCart = asyncHandler(async (req, res) => {
   const products = await cartDao.getCartProductsDao(cart.id);
   const packages = buyerType.toLowerCase() === "wholesale" ? [] : await cartDao.getCartPackagesDao(cart.id);
 
-  // Format packages to include totalItems
+  // Fetch linked active/enabled Add-on packages for all Main packages in the cart
+  const mainPackageIds = packages
+    .filter((pkg) => String(pkg.useOfPack || "Main") === "Main")
+    .map((pkg) => pkg.packageId);
+  const addOnsByMainId = await productDao.getAddOnsForPackagesDao(mainPackageIds);
+
+  // Format packages to include totalItems, useOfPack, and linked addOnPacks
   const formattedPackages = await Promise.all(
     packages.map(async (pkg) => {
       const items = await productDao.getAllPackageItemsDao(pkg.packageId);
       const totalItems = items.reduce((sum, item) => sum + (item.quantity || 1), 0);
+      const useOfPack = pkg.useOfPack || "Main";
       return {
         id: pkg.packageId,
         name: pkg.name,
@@ -60,7 +67,9 @@ exports.getUserCart = asyncHandler(async (req, res) => {
         totalItems: totalItems || 1,
         isUnavailable: pkg.status !== "Enabled" || pkg.isValid !== 1,
         packageType: pkg.packageType || null,
+        useOfPack,
         endDate: pkg.endDate || null,
+        addOnPacks: useOfPack === "Main" ? addOnsByMainId[Number(pkg.packageId)] || [] : [],
       };
     })
   );

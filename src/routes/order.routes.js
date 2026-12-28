@@ -29,6 +29,7 @@ router.post("/check-coupon", authMiddleware, orderEp.checkCouponAvalability);
 router.post("/create-order", authMiddleware, orderEp.createOrder);
 
 router.get("/invoice/:orderId", authMiddleware, orderEp.getInvoiceByOrderId);
+router.get("/confirmed-subscription-check", authMiddleware, orderEp.checkConfirmedSubscriptionOnDate);
 router.get("/schedule-orders", authMiddleware, orderEp.getOrdersForSheduleDateEndpoint);
 router.get("/schedule-orders/:sheduleDate", authMiddleware, orderEp.getOrdersForSheduleDateEndpoint);
 router.get("/order-confirmation/subscription/:orderId/:sheduleDate", authMiddleware, orderEp.getSubscriptionDeliveryConfirmation);
