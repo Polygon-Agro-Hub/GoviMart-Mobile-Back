@@ -282,7 +282,7 @@ exports.getSubscriptionAllocationsDao = async (userId) => {
       AND o.orderApp = 'Marketplace'
       AND os.lastSheduleDate >= ${today}
       AND os.usedallocated IS NOT NULL
-    ORDER BY os.lastSheduleDate ASC
+    ORDER BY o.createdAt DESC, os.id DESC
   `;
   const [results] = await db.collectionofficer.promise().query(query, [userId]);
   return results;
