@@ -3107,13 +3107,19 @@ const getDeliveryChargeDao = (
     hasDeliveryItems,
     city,
     isFreeDelivery = false,
-    fallbackCharge = 0,
+    fallbackCharge = null,
 ) => {
     return new Promise((resolve) => {
         if (isFreeDelivery || isPickup || !hasDeliveryItems) {
             return resolve("0.00");
         }
-        if (fallbackCharge && parseFloat(fallbackCharge) > 0) {
+        if (
+            fallbackCharge !== null &&
+            fallbackCharge !== undefined &&
+            fallbackCharge !== "" &&
+            !isNaN(parseFloat(fallbackCharge)) &&
+            parseFloat(fallbackCharge) >= 0
+        ) {
             return resolve(parseFloat(fallbackCharge).toFixed(2));
         }
         if (!city || city === "N/A") {
@@ -3246,6 +3252,7 @@ exports.getInvoiceByOrderIdDao = (
                 po.couponValue AS couponValue,
                 po.couponType AS couponType,
                 po.deliveryCharge AS deliveryCharge,
+                po.curDlvrCharge AS curDlvrCharge,
                 po.id AS processOrderId,
                 po.invNo AS invoiceNumber,
                 po.paymentMethod AS paymentMethod,
@@ -3404,14 +3411,48 @@ exports.getInvoiceByOrderIdDao = (
                             (Array.isArray(familyPackItems) && familyPackItems.length > 0) ||
                             (Array.isArray(additionalItems) && additionalItems.length > 0);
 
+                        let hasSameDaySubscriptionFreeDelivery = false;
+                        if (!isSubscription && !isPickup && processOrderId) {
+                            try {
+                                const [subMatchRows] = await db.collectionofficer.promise().query(
+                                    `SELECT po.id
+                                     FROM processorders po
+                                     INNER JOIN orders o ON o.id = po.orderId
+                                     INNER JOIN processorders cur ON cur.id = ?
+                                     WHERE o.userId = ?
+                                       AND LOWER(TRIM(COALESCE(o.ordType, ''))) IN ('subcription', 'subscription')
+                                       AND LOWER(TRIM(COALESCE(po.status, ''))) = 'ordered'
+                                       AND COALESCE(po.isConfirmed, 0) = 1
+                                       AND DATE(po.sheduleDate) = DATE(cur.sheduleDate)
+                                     LIMIT 1`,
+                                    [processOrderId, userId],
+                                );
+                                hasSameDaySubscriptionFreeDelivery =
+                                    Array.isArray(subMatchRows) && subMatchRows.length > 0;
+                            } catch (subErr) {
+                                console.warn(
+                                    "⚠️ [getInvoiceByOrderIdDao] same-day subscription check error:",
+                                    subErr.message,
+                                );
+                            }
+                        }
+
+                        const storedDeliveryCharge =
+                            invoice.curDlvrCharge != null && invoice.curDlvrCharge !== ""
+                                ? invoice.curDlvrCharge
+                                : invoice.deliveryCharge;
+                        const isFreeDelivery =
+                            Boolean(isFreeDeliveryCoupon) ||
+                            hasSameDaySubscriptionFreeDelivery;
+
                         const deliveryFee = isSubscription
                             ? "0.00"
                             : await getDeliveryChargeDao(
                                 isPickup,
                                 hasDeliveryItems,
                                 billingInfo.city,
-                                isFreeDeliveryCoupon,
-                                invoice.deliveryCharge,
+                                isFreeDelivery,
+                                storedDeliveryCharge,
                             );
 
                         const pickupInfo = await getPickupInfoDao(
@@ -3468,16 +3509,21 @@ exports.getInvoiceByOrderIdDao = (
                                 ? parseFloat(invoice.couponValue || 0).toFixed(2)
                                 : "0.00";
 
-                        const calculatedGrandTotal = (
+                        const calculatedGrandTotal = Math.max(
+                            0,
                             parseFloat(additionalItemsTotal) +
-                            parseFloat(familyPackTotal) +
-                            parseFloat(deliveryFee || 0) -
-                            parseFloat(orderDiscount) -
-                            parseFloat(couponDiscount)
+                                parseFloat(familyPackTotal) +
+                                parseFloat(deliveryFee || 0) -
+                                parseFloat(orderDiscount) -
+                                parseFloat(couponDiscount),
                         ).toFixed(2);
 
-                        // Use fullTotal directly from orders table if available, fallback to calculatedGrandTotal
+                        // Use fullTotal directly from processorders if available (unless same-day subscription waived a stored deliveryCharge)
+                        const hasWaivedStoredDelivery =
+                            hasSameDaySubscriptionFreeDelivery &&
+                            parseFloat(storedDeliveryCharge || 0) > 0;
                         const orderFullTotal =
+                            !hasWaivedStoredDelivery &&
                             invoice.fullTotal !== null &&
                                 invoice.fullTotal !== undefined &&
                                 !isNaN(parseFloat(invoice.fullTotal))
@@ -3505,8 +3551,9 @@ exports.getInvoiceByOrderIdDao = (
                             creditPaid: invoice.creditPaid,
                             moneyPaid: invoice.moneyPaid,
                             qrCode: invoice.qrCode || null,
-                            amountDue: `Rs. ${parseFloat(invoice.fullTotal || 0).toFixed(2)}`,
+                            amountDue: `Rs. ${orderFullTotal}`,
                             isFreeDeliveryCoupon: !!isFreeDeliveryCoupon,
+                            hasSameDaySubscriptionFreeDelivery,
                             isSubscription: isSubscription,
                             ordType: invoice.ordType || "Regular",
                             familyPackItems: processedFamilyPackItems.map((item) => ({
@@ -3792,6 +3839,7 @@ exports.markOrderPaidDao = async (identifier, arg1 = null, arg2 = null) => {
                     po.paymentMethod,
                     COALESCE(o.isPackage, 0) AS isPackage,
                     COALESCE(o.isFinalizeImdt, 0) AS isFinalizeImdt,
+                    o.orderApp,
                     o.ordType,
                     o.delivaryMethod,
                     o.userId
@@ -3810,14 +3858,12 @@ exports.markOrderPaidDao = async (identifier, arg1 = null, arg2 = null) => {
             let updatedAny = false;
             for (const row of lockedRows) {
                 const wasConfirmed = Number(row.isConfirmed) === 1;
+                const isDashOrder =
+                    String(row.orderApp || "").trim().toLowerCase() === "dash";
                 const pkgFlag = Number(row.isPackage || 0);
                 const imdtFlag = Number(row.isFinalizeImdt || 0);
                 const nextIsConfirmed =
-                    pkgFlag === 0
-                        ? 1
-                        : imdtFlag === 0
-                          ? 0
-                          : 1;
+                    isDashOrder || pkgFlag === 0 || imdtFlag !== 0 ? 1 : 0;
 
                 const resolvedMoneyPaid =
                     Number(row.moneyPaid) > 0
@@ -3843,7 +3889,10 @@ exports.markOrderPaidDao = async (identifier, arg1 = null, arg2 = null) => {
                     updatedAny = true;
                 }
 
-                if (!wasConfirmed && nextIsConfirmed === 1) {
+                if (
+                    (!wasConfirmed && nextIsConfirmed === 1) ||
+                    (isDashOrder && nextIsConfirmed === 1)
+                ) {
                     await exports.ensureProcessOrderQrCodeWithTransaction(connection, row);
                 }
             }
@@ -4423,7 +4472,7 @@ exports.payReminderOrderDao = async ({
                     po.fullTotal, po.amount, po.moneyPaid, po.creditPaid,
                     po.isPaid, po.isConfirmed, po.sheduleDate,
                     po.deliveryCharge, po.curDlvrCharge, po.paymentMethod,
-                    o.isPackage, o.isFinalizeImdt, o.ordType, o.delivaryMethod, o.userId
+                    o.isPackage, o.isFinalizeImdt, o.orderApp, o.ordType, o.delivaryMethod, o.userId
              FROM collection_officer.processorders po
              INNER JOIN collection_officer.orders o ON po.orderId = o.id
              WHERE (po.id = ? OR po.orderId = ? OR o.id = ?)
@@ -4461,14 +4510,12 @@ exports.payReminderOrderDao = async ({
                   ? orderFullTotal
                   : cardPaidAmount + existingCreditPaid;
 
+        const isDashOrder =
+            String(order.orderApp || "").trim().toLowerCase() === "dash";
         const pkgFlag = Number(order.isPackage || 0);
         const imdtFlag = Number(order.isFinalizeImdt || 0);
         const nextIsConfirmed =
-            pkgFlag === 0
-                ? 1
-                : imdtFlag === 0
-                  ? 0
-                  : 1;
+            isDashOrder || pkgFlag === 0 || imdtFlag !== 0 ? 1 : 0;
 
         await queryWithTx(
             connection,
@@ -4482,7 +4529,10 @@ exports.payReminderOrderDao = async ({
             [totalAmount, cardPaidAmount, nextIsConfirmed, realProcessOrderId],
         );
 
-        if (!wasConfirmed && nextIsConfirmed === 1) {
+        if (
+            (!wasConfirmed && nextIsConfirmed === 1) ||
+            (isDashOrder && nextIsConfirmed === 1)
+        ) {
             await exports.ensureProcessOrderQrCodeWithTransaction(connection, order);
         }
 
