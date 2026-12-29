@@ -214,6 +214,27 @@ exports.getAccountDetails = asyncHandler(async (req, res) => {
   }
 });
 
+exports.getSubscriptionAllocations = asyncHandler(async (req, res) => {
+  try {
+    const rows = await customerDao.getSubscriptionAllocationsDao(req.user.id);
+
+    const data = rows.map((row) => ({
+      id: String(row.id),
+      name: row.packageName || `Subscription Order #${row.orderId}`,
+      remainingAmount: Number(row.usedAllocated || 0),
+      endsOn: row.endsOn,
+      pausedUntil: row.pausedUntil || undefined,
+    }));
+
+    return res.status(200).json({ status: true, data });
+  } catch (error) {
+    console.error("❌ Subscription allocation fetch error:", error);
+    return res
+      .status(500)
+      .json({ status: false, message: "Failed to load subscriptions" });
+  }
+});
+
 // ---------- Add User Address ----------
 exports.addAddress = asyncHandler(async (req, res) => {
   try {
@@ -813,7 +834,7 @@ exports.resendPhoneChangeOtp = asyncHandler(async (req, res) => {
 exports.updateCreditBalance = asyncHandler(async (req, res) => {
   try {
     const userId = req.user.id;
-    const { creditBalance } = req.body;
+    const { creditBalance, reference, transactionId, checkoutId } = req.body;
 
     if (creditBalance === undefined || creditBalance === null) {
       return res.status(400).json({
@@ -830,7 +851,11 @@ exports.updateCreditBalance = asyncHandler(async (req, res) => {
       });
     }
 
-    const result = await customerDao.updateCreditBalanceDao(userId, amountToAdd);
+    const result = await customerDao.updateCreditBalanceDao(userId, amountToAdd, {
+      reference,
+      transactionId,
+      checkoutId,
+    });
 
     return res.status(200).json({
       status: true,
