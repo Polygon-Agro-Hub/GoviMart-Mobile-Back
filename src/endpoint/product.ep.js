@@ -90,9 +90,10 @@ exports.getPackageDetails = async (req, res) => {
     const { packageId } =
       await ProductValidate.packageDetailsSchema.validateAsync(req.params);
 
-    const [packageItemData, packageInfo] = await Promise.all([
+    const [packageItemData, packageInfo, addOnsMap] = await Promise.all([
       ProductDao.getAllPackageItemsDao(packageId),
       ProductDao.getPackageDetailsByIdDao(packageId),
+      ProductDao.getAddOnsForPackagesDao([packageId]),
     ]);
 
     if ((!packageItemData || packageItemData.length === 0) && !packageInfo) {
@@ -114,6 +115,7 @@ exports.getPackageDetails = async (req, res) => {
       quarterlyPrice: Number(packageInfo?.quarterlyPrice) || 0,
       halfYearPrice: Number(packageInfo?.halfYearPrice) || 0,
       annualPrice: Number(packageInfo?.annualPrice) || 0,
+      addOnPacks: addOnsMap[Number(packageId)] || [],
     });
   } catch (err) {
     console.error("❌ Error during get product:", err);
@@ -282,3 +284,45 @@ exports.getPackageItemProducts = async (req, res) => {
     });
   }
 };
+
+/**
+ * GET /api/product/package-addons/:mainId
+ * Returns enabled Add-on packages linked to a main package via packageaddon.
+ */
+exports.getPackageAddOns = async (req, res) => {
+  try {
+    const rawId = req.params.packageId ?? req.params.mainId;
+    const packageId = Number(rawId);
+    if (!Number.isInteger(packageId) || packageId <= 0) {
+      return res.status(400).json({
+        status: false,
+        message: "Valid packageId is required",
+        addOnPacks: [],
+        addOns: [],
+      });
+    }
+
+    const addOnsMap = await ProductDao.getAddOnsForPackagesDao([packageId]);
+    const addOnPacks = addOnsMap[packageId] || [];
+
+    return res.status(200).json({
+      status: true,
+      message: addOnPacks.length
+        ? "Add-on packages fetched successfully."
+        : "No add-on packages found.",
+      mainId: packageId,
+      addOnPacks,
+      addOns: addOnPacks,
+    });
+  } catch (err) {
+    console.error("❌ Error fetching package add-ons:", err);
+    return res.status(500).json({
+      status: false,
+      message: "An error occurred while fetching add-on packages.",
+      addOnPacks: [],
+      addOns: [],
+    });
+  }
+};
+
+exports.getPackageAddons = exports.getPackageAddOns;

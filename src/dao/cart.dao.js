@@ -82,6 +82,7 @@ exports.getCartPackagesDao = (cartId) => {
         mp.status,
         mp.isValid,
         mp.packageType,
+        mp.useOfPack,
         DATE_FORMAT(mp.endDate, '%Y-%m-%d') AS endDate
       FROM cartpackage cp
       JOIN marketplacepackages mp ON cp.packageId = mp.id

@@ -525,7 +525,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
     }
 
     const {
-        cartId, isSubscription, subscriptionPackageId, subscriptionPlan,
+        cartId, isSubscription, subscriptionPackageId, addOnPackageIds, subscriptionPlan,
         paymentMethod, grandTotal, discountAmount, deliveryCharge,
         creditPaid, moneyPaid, isFinalizeImdt, checkoutDetails,
         checkoutSessionId, paymentId,
@@ -684,11 +684,47 @@ exports.createOrder = asyncHandler(async (req, res) => {
             weeks = 12;
         }
         subscriptionWeeks = weeks;
-        subscriptionSinglePackagePrice = Math.round(weeklyPrice * 100) / 100;
 
-        cartItems = [{ packageId: subPackageId, qty: 1, itemType: "package" }];
+        // Validate optional add-on packages linked to this main subscription package
+        const requestedAddOnIds = [
+            ...new Set(
+                (Array.isArray(addOnPackageIds) ? addOnPackageIds : [])
+                    .map((id) => Number(id))
+                    .filter((id) => Number.isInteger(id) && id > 0),
+            ),
+        ];
+        let addOnsWeeklyTotal = 0;
+        const validatedAddOnItems = [];
+        if (requestedAddOnIds.length > 0) {
+            const addOnsMap = await ProductDao.getAddOnsForPackagesDao([subPackageId]);
+            const allowedAddOns = new Map(
+                (addOnsMap[subPackageId] || []).map((ao) => [Number(ao.id), ao]),
+            );
+            for (const addOnId of requestedAddOnIds) {
+                const addOn = allowedAddOns.get(addOnId);
+                if (!addOn) {
+                    return safeRespond(409, {
+                        status: false,
+                        code: "ITEMS_UNAVAILABLE",
+                        message: "One or more selected add-on packages are no longer available.",
+                        disabledCount: 0,
+                        invalidCount: 1,
+                    });
+                }
+                addOnsWeeklyTotal += Math.round((Number(addOn.price) || 0) * 100) / 100;
+                validatedAddOnItems.push({ packageId: addOnId, qty: 1, itemType: "package" });
+            }
+        }
+
+        const combinedWeeklyPrice = Math.round((weeklyPrice + addOnsWeeklyTotal) * 100) / 100;
+        subscriptionSinglePackagePrice = combinedWeeklyPrice;
+
+        cartItems = [
+            { packageId: subPackageId, qty: 1, itemType: "package" },
+            ...validatedAddOnItems,
+        ];
         hasPackages = true;
-        calculatedPackagesTotal = Math.round(weeklyPrice * weeks * 100) / 100;
+        calculatedPackagesTotal = Math.round(combinedWeeklyPrice * weeks * 100) / 100;
         calculatedNormalItemsTotal = calculatedPackagesTotal;
         calculatedDiscountedItemsTotal = calculatedPackagesTotal;
     } else {
@@ -989,8 +1025,16 @@ exports.createOrder = asyncHandler(async (req, res) => {
         ? parseScheduleDate(checkoutDetails.earliestDeliveryDate)
         : null;
     if (!earliestDateObj) {
-        earliestDateObj = new Date();
-        earliestDateObj.setDate(earliestDateObj.getDate() + 3);
+        const nowColombo = dayjs().tz(TZ);
+        const isWholesaleBuyer = String(buyerType || "").toLowerCase().includes("wholesale");
+        const isAfterCutoff = nowColombo.hour() >= 18;
+        const baseGapDays = isWholesaleBuyer || !hasPackages ? 2 : 3;
+        const extraGapDays = isAfterCutoff ? baseGapDays + 1 : baseGapDays;
+        earliestDateObj = new Date(
+            nowColombo.year(),
+            nowColombo.month(),
+            nowColombo.date() + extraGapDays,
+        );
     }
     const earliestDateStr = toDateStr(earliestDateObj);
 
@@ -1728,6 +1772,31 @@ const getColomboDatePlus = (days) => {
  *
  * Add ?exact=1&sheduleDate=YYYY-MM-DD to fetch one specific day for both types.
  */
+exports.checkConfirmedSubscriptionOnDate = asyncHandler(async (req, res) => {
+    const userId = req.user?.id || req.user?.userId;
+    const scheduleDate = String(
+        req.query.sheduleDate || req.query.scheduleDate || "",
+    ).trim();
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(scheduleDate)) {
+        return res.status(400).json({
+            status: false,
+            message: "Valid sheduleDate (YYYY-MM-DD) is required",
+            hasConfirmedSubscription: false,
+        });
+    }
+
+    const result = await RetailOrderDao.checkConfirmedSubscriptionOnDateDao(
+        userId,
+        scheduleDate,
+    );
+
+    return res.status(200).json({
+        status: true,
+        ...result,
+    });
+});
+
 exports.getOrdersForSheduleDateEndpoint = asyncHandler(async (req, res) => {
     const userId = req.user?.id || req.user?.userId;
 
@@ -1746,8 +1815,10 @@ exports.getOrdersForSheduleDateEndpoint = asyncHandler(async (req, res) => {
     const isWholesale =
         String(buyerType || "").trim().toLowerCase() === "wholesale";
 
-    const alaCarteGap = 2;
-    const packageGap = isWholesale ? 2 : 3;
+    const nowColombo = dayjs().tz(TZ);
+    const isAfterCutoff = nowColombo.hour() >= 18;
+    const alaCarteGap = isAfterCutoff ? 3 : 2;
+    const packageGap = (isWholesale ? 2 : 3) + (isAfterCutoff ? 1 : 0);
 
     // The client date is ignored unless exact=1 is sent
     const explicitDate = req.query.sheduleDate || req.params.sheduleDate;

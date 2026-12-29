@@ -1,12 +1,12 @@
 {
   "android": {
-    "latestVersion": "1.0.25",
-    "minimumVersion": "1.0.25",
+    "latestVersion": "1.0.26",
+    "minimumVersion": "1.0.26",
     "minOsVersion": "24"
   },
   "ios": {
-    "latestVersion": "1.0.25",
-    "minimumVersion": "1.0.25"
+    "latestVersion": "1.0.26",
+    "minimumVersion": "1.0.26"
   },
   "messages": {
     "softTitle": "New Update Available",
