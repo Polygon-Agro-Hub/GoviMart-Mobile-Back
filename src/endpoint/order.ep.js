@@ -1119,13 +1119,6 @@ exports.createOrder = asyncHandler(async (req, res) => {
                                 couponErr.code = "COUPON_INVALID";
                                 throw couponErr;
                             }
-                            if (isRowSelling) {
-                                const couponErr = new Error(
-                                    "Only one Selling voucher can be applied per order. You can add free vouchers or promo coupons.",
-                                );
-                                couponErr.code = "COUPON_INVALID";
-                                throw couponErr;
-                            }
                         } else {
                             resolvedFirstIsSelling = isRowSelling;
                         }
@@ -1580,11 +1573,21 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     ) {
                         (async () => {
                             try {
-                                const availableVouchers = await RetailOrderDao.getAvailableGiveawayVouchersDao();
+                                const rawVouchers = await RetailOrderDao.getAvailableGiveawayVouchersDao();
+                                const nowColombo = dayjs().tz(TZ);
+                                const availableVouchers = (Array.isArray(rawVouchers) ? rawVouchers : []).filter((v) => {
+                                    const st = String(v.status || "").trim().toLowerCase();
+                                    if (st !== "enabled" && st !== "active") return false;
+                                    const start = toColombo(v.startDate)?.startOf("day") || null;
+                                    const end = toColombo(v.endDate)?.endOf("day") || null;
+                                    if (start && nowColombo.isBefore(start)) return false;
+                                    if (end && nowColombo.isAfter(end)) return false;
+                                    return true;
+                                });
                                 console.log(
-                                    `🎁 [createOrder Giveaway] Available Giveaway vouchers (usedCount=0, isSended=0): ${Array.isArray(availableVouchers) ? availableVouchers.length : 0}`
+                                    `🎁 [createOrder Giveaway] Available Giveaway vouchers (enabled, valid, usedCount=0, isSended=0): ${availableVouchers.length}`
                                 );
-                                if (!Array.isArray(availableVouchers) || availableVouchers.length === 0) {
+                                if (availableVouchers.length === 0) {
                                     return;
                                 }
 
