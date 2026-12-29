@@ -1703,7 +1703,7 @@ exports.cancelOrderDao = async ({ orderId, processOrderId, userId }) => {
             // Read-only lock to confirm subscription upfront allocation without mutating usedallocated/remainOrdCount
             const subRows = await run(
                 connection,
-                `SELECT packPrice, allocatedAmount, usedallocated
+                `SELECT packPrice, allPackPrice, allocatedAmount, usedallocated
                  FROM ordersubcriptions
                  WHERE orderId = ?
                  LIMIT 1
@@ -1717,7 +1717,7 @@ exports.cancelOrderDao = async ({ orderId, processOrderId, userId }) => {
             ) {
                 subAllocatedPackPrice = Math.max(
                     0,
-                    parseFloat(subRow.packPrice) || 0,
+                    parseFloat(subRow.allPackPrice ?? subRow.packPrice) || 0,
                 );
             }
         }
@@ -2386,7 +2386,7 @@ exports.confirmOrderWithLivePricesDao = async ({
                 `UPDATE ordersubcriptions
                  SET usedallocated = GREATEST(
                      0,
-                     usedallocated - COALESCE(packPrice, 0)
+                     usedallocated - COALESCE(allPackPrice, packPrice, 0)
                  )
                  WHERE orderId = ?
                    AND usedallocated IS NOT NULL
@@ -2711,7 +2711,7 @@ exports.cancelOrderBeforeConfirmDao = async ({
         if (isSubscriptionOrder) {
             const subRows = await run(
                 connection,
-                `SELECT packPrice, allocatedAmount, usedallocated
+                `SELECT packPrice, allPackPrice, allocatedAmount, usedallocated
                  FROM ordersubcriptions
                  WHERE orderId = ?
                  LIMIT 1
@@ -2725,7 +2725,7 @@ exports.cancelOrderBeforeConfirmDao = async ({
             ) {
                 subAllocatedPackPrice = Math.max(
                     0,
-                    parseFloat(subRow.packPrice) || 0,
+                    parseFloat(subRow.allPackPrice ?? subRow.packPrice) || 0,
                 );
             }
         }

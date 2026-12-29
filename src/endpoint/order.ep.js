@@ -647,6 +647,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
     let calculatedDiscountedItemsTotal = 0;
     let calculatedPackagesTotal = 0;
     let subscriptionWeeks = null;
+    let subscriptionMainPackagePrice = null;
     let subscriptionSinglePackagePrice = null;
 
     if (isSubscriptionOrder) {
@@ -717,6 +718,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
         }
 
         const combinedWeeklyPrice = Math.round((weeklyPrice + addOnsWeeklyTotal) * 100) / 100;
+        subscriptionMainPackagePrice = Math.round(weeklyPrice * 100) / 100;
         subscriptionSinglePackagePrice = combinedWeeklyPrice;
 
         cartItems = [
@@ -1119,13 +1121,6 @@ exports.createOrder = asyncHandler(async (req, res) => {
                                 couponErr.code = "COUPON_INVALID";
                                 throw couponErr;
                             }
-                            if (isRowSelling) {
-                                const couponErr = new Error(
-                                    "Only one Selling voucher can be applied per order. You can add free vouchers or promo coupons.",
-                                );
-                                couponErr.code = "COUPON_INVALID";
-                                throw couponErr;
-                            }
                         } else {
                             resolvedFirstIsSelling = isRowSelling;
                         }
@@ -1372,7 +1367,11 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     const totalOrderCount = targetDates.length;
                     const firstScheduleDate = targetDates[0];
                     const lastScheduleDate = targetDates[targetDates.length - 1];
-                    const remainingOrderCount = Math.max(0, totalOrderCount - 1);
+                    const firstIsConfirmed = shouldAutoConfirm(firstScheduleDate);
+                    const remainingOrderCount =
+                        firstIsConfirmed === 1
+                            ? Math.max(0, totalOrderCount - 1)
+                            : totalOrderCount;
 
                     const clientIsPaid = serverVerifiedIsPaid;
                     const rowCreditPaid =
@@ -1383,8 +1382,6 @@ exports.createOrder = asyncHandler(async (req, res) => {
                         ? Math.max(0, parseFloat((processOrderBaseTotal - rowCreditPaid).toFixed(2)))
                         : 0;
                     const rowAmount = clientIsPaid === 1 ? processOrderBaseTotal : 0;
-
-                    const firstIsConfirmed = shouldAutoConfirm(firstScheduleDate);
                     const proc = await RetailOrderDao.createProcessOrderWithTransactionDao(connection, {
                         orderId,
                         paymentMethod: paymentMethod || "Card",
@@ -1423,6 +1420,10 @@ exports.createOrder = asyncHandler(async (req, res) => {
                         allocatedAmount: isSubscriptionOrder ? calculatedGrandTotal : null,
                         usedallocated: subUsedAllocated,
                         packPrice:
+                            isSubscriptionOrder && subscriptionMainPackagePrice !== null
+                                ? subscriptionMainPackagePrice
+                                : null,
+                        allPackPrice:
                             isSubscriptionOrder && subscriptionSinglePackagePrice !== null
                                 ? subscriptionSinglePackagePrice
                                 : null,
@@ -1580,11 +1581,21 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     ) {
                         (async () => {
                             try {
-                                const availableVouchers = await RetailOrderDao.getAvailableGiveawayVouchersDao();
+                                const rawVouchers = await RetailOrderDao.getAvailableGiveawayVouchersDao();
+                                const nowColombo = dayjs().tz(TZ);
+                                const availableVouchers = (Array.isArray(rawVouchers) ? rawVouchers : []).filter((v) => {
+                                    const st = String(v.status || "").trim().toLowerCase();
+                                    if (st !== "enabled" && st !== "active") return false;
+                                    const start = toColombo(v.startDate)?.startOf("day") || null;
+                                    const end = toColombo(v.endDate)?.endOf("day") || null;
+                                    if (start && nowColombo.isBefore(start)) return false;
+                                    if (end && nowColombo.isAfter(end)) return false;
+                                    return true;
+                                });
                                 console.log(
-                                    `🎁 [createOrder Giveaway] Available Giveaway vouchers (usedCount=0, isSended=0): ${Array.isArray(availableVouchers) ? availableVouchers.length : 0}`
+                                    `🎁 [createOrder Giveaway] Available Giveaway vouchers (enabled, valid, usedCount=0, isSended=0): ${availableVouchers.length}`
                                 );
-                                if (!Array.isArray(availableVouchers) || availableVouchers.length === 0) {
+                                if (availableVouchers.length === 0) {
                                     return;
                                 }
 

@@ -304,6 +304,7 @@ exports.getAddOnsForPackagesDao = (mainPackageIds) => {
       const itemsSql = `
         SELECT
           pd.packageId,
+          pd.productTypeId,
           pt.typeName AS name,
           pd.qty AS count
         FROM packagedetails pd
@@ -353,6 +354,8 @@ exports.getAddOnsForPackagesDao = (mainPackageIds) => {
             const pkgId = Number(item.packageId);
             if (!itemsByPkg[pkgId]) itemsByPkg[pkgId] = [];
             itemsByPkg[pkgId].push({
+              productTypeId:
+                item.productTypeId != null ? Number(item.productTypeId) : null,
               name: item.name,
               count: Number(item.count) || 1,
             });
