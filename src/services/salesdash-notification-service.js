@@ -1,4 +1,5 @@
 const { SALESDASH_TRIGGER_SECRET } = require("../constants/notification-secrets");
+const { isTestUserId } = require("./test-account.service.js");
 
 /**
  * Service to notify Sales Dash Mobile API over HTTP webhook from Polygon backend.
@@ -73,6 +74,14 @@ const triggerSalesDashNotification = async ({
   if (!salesAgentId) {
     console.log(
       `ℹ️ [SalesDash Notification] Order ${orderId} is not assigned to any Sales Agent. Skipping.`
+    );
+    return true;
+  }
+
+  const customerUserId = await resolveCustomerUserId(orderId);
+  if (customerUserId && (await isTestUserId(customerUserId))) {
+    console.log(
+      `[SalesDash Notification] Test user detected for order ${orderId} (userId: ${customerUserId}). Suppressing SalesDash notification.`
     );
     return true;
   }

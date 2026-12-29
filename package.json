@@ -32,7 +32,7 @@
     "socket.io": "^4.8.3",
     "swagger-jsdoc": "^6.2.8",
     "swagger-ui-express": "^5.0.1",
-    "uuid": "^8.3.2"
+    "uuid": "^14.0.3"
   },
   "devDependencies": {
     "@types/supertest": "^7.2.0",
