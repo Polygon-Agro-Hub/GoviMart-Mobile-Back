@@ -2924,10 +2924,11 @@ exports.incrementCouponUsedCountWithTransactionDao = (connection, couponId) => {
 };
 
 /**
- * Fetch available giveaway vouchers (category = 'Giveaway', unused and unsent)
+ * Fetch available giveaway vouchers (category = 'Giveaway', enabled/active, not expired, unused and unsent)
  */
 exports.getAvailableGiveawayVouchersDao = () => {
     return new Promise((resolve, reject) => {
+        const todayColombo = toColomboDateStr(new Date());
         const sql = `
             SELECT
                 id, category, applicatedTo, code, type, percentage, status,
@@ -2935,10 +2936,13 @@ exports.getAvailableGiveawayVouchersDao = () => {
                 allowCount, usedCount, isSended
             FROM coupon
             WHERE LOWER(category) IN ('giveaway', 'giveaway voucher')
+              AND LOWER(TRIM(COALESCE(status, ''))) IN ('enabled', 'active')
+              AND (endDate IS NULL OR DATE(endDate) >= ?)
+              AND (startDate IS NULL OR DATE(startDate) <= ?)
               AND COALESCE(usedCount, 0) = 0
               AND COALESCE(isSended, 0) = 0
         `;
-        db.collectionofficer.query(sql, [], (err, results) => {
+        db.collectionofficer.query(sql, [todayColombo, todayColombo], (err, results) => {
             if (err) return reject(err);
             resolve(results || []);
         });
