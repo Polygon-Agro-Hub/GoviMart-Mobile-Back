@@ -2,6 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const nodemailer = require("nodemailer");
 const dayjs = require("dayjs");
+const { isTestEmail, getSinkEmail } = require("../test-account.service.js");
 const utc = require("dayjs/plugin/utc");
 const timezone = require("dayjs/plugin/timezone");
 
@@ -200,7 +201,7 @@ const createTransporter = () =>
  * Throws if SMTP credentials/recipient are missing or sending fails so caller does not mark isSended = 1.
  */
 exports.sendGiveawayVoucherEmail = async ({ customerEmail, customerName, voucher }) => {
-    const recipient = String(customerEmail || "").trim();
+    let recipient = String(customerEmail || "").trim();
     if (!recipient) {
         throw new Error("Customer email is missing");
     }
@@ -211,10 +212,17 @@ exports.sendGiveawayVoucherEmail = async ({ customerEmail, customerName, voucher
         throw new Error("Email service credentials are not configured");
     }
 
-    const { subject, html, attachments } = buildGiveawayVoucherEmailHtml({
+    let { subject, html, attachments } = buildGiveawayVoucherEmailHtml({
         customerName,
         voucher,
     });
+
+    const sinkEmail = getSinkEmail();
+    if (sinkEmail && (await isTestEmail(recipient))) {
+        console.log(`[GiveawayEmail] Test email detected: ${recipient}. Redirecting to sink: ${sinkEmail}`);
+        recipient = sinkEmail;
+        subject = `[REVIEW] ${subject}`;
+    }
     const { headline, term } = getDiscountLabels(voucher);
     const validUntil = formatValidUntil(voucher.endDate);
     const minLimitText =

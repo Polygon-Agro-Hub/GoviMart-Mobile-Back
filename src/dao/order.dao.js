@@ -1,4 +1,6 @@
 const db = require("../startup/database");
+const { isTestUserId } = require("../services/test-account.service.js");
+
 const { generateAndUploadQRCode } = require("../utils/qrCode.util");
 
 const round2 = (n) => Number((Number(n) || 0).toFixed(2));
@@ -817,14 +819,16 @@ exports.createOrderWithTransactionDao = (connection, orderData) => {
                     : JSON.stringify(daysToStore)
                 : null;
 
-        const insertOrder = (assignCoMCenId) => {
+        const insertOrder = async (assignCoMCenId) => {
+            const isTestOrder = (await isTestUserId(userId)) ? 1 : 0;
             const sql = `
                 INSERT INTO orders (
                     userId, orderApp, ordType, delivaryMethod, centerId, buildingType,
                     title, fullName, phonecode1, phone1, phonecode2, phone2,
                     sheduleType, validityPeriod, selectedDays, sheduleTime,
-                    isPackage, isFinalizeImdt, latitude, longitude, assignCoMCenId
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    isPackage, isFinalizeImdt, latitude, longitude, assignCoMCenId,
+                    isTestOrder
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `;
             const values = [
                 userId,
@@ -848,6 +852,7 @@ exports.createOrderWithTransactionDao = (connection, orderData) => {
                 latitude ? parseFloat(latitude) : null,
                 longitude ? parseFloat(longitude) : null,
                 assignCoMCenId,
+                isTestOrder,
             ];
             connection.query(sql, values, (err, results) => {
                 if (err) return reject(err);

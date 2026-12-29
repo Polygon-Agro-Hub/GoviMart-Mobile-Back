@@ -8,6 +8,7 @@ const nodemailer = require("nodemailer");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { isTestPhone, isTestEmail, getSinkEmail } = require("../services/test-account.service.js");
 
 // Brute-force lockout & rate limiting
 const signupLockouts = new Map(); // key -> lockoutUntil timestamp (ms)
@@ -396,6 +397,13 @@ const sendEmailOtp = async (email, otp, options = {}) => {
     text: `Hello,\n\n${introText ? introText + '\n\n' : ''}${actionText}\n\n${otp}\n\nThis code is valid for 4 minutes.\n${instructionText}`,
   };
 
+  const sinkEmail = getSinkEmail();
+  if (sinkEmail && (await isTestEmail(mailOptions.to))) {
+    console.log(`[Auth EP] Test email detected: ${mailOptions.to}. Redirecting to sink: ${sinkEmail}`);
+    mailOptions.to = sinkEmail;
+    mailOptions.subject = `[REVIEW] ${mailOptions.subject}`;
+  }
+
   await transporter.sendMail(mailOptions);
 };
 
@@ -410,6 +418,11 @@ const sendShoutoutSms = async (phoneNumber, code) => {
   }
 
   const formattedPhone = `+${cleanDigits}`;
+
+  if (await isTestPhone(formattedPhone)) {
+    console.log(`[Auth EP] Test phone detected: ${formattedPhone}. Suppressing SMS OTP.`);
+    return "TEST_SUCCESS_REF";
+  }
 
   const message = `Your Polygon verification code is: ${code}.`;
   const apiUrl = "https://api.getshoutout.com/coreservice/messages";
