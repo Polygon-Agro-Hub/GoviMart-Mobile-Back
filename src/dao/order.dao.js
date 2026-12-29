@@ -934,10 +934,10 @@ const resolveOrderTypeAndPricingWithTransaction = async (
     const isSub = isSubscriptionOrdType(orderRow.ordType);
 
     if (isSub) {
-        // Subscription order: lock ordersubcriptions and use packPrice + subscription allocation
+        // Subscription order: lock ordersubcriptions and use allPackPrice (fallback packPrice) + subscription allocation
         const subRows = await queryWithTx(
             connection,
-            `SELECT id, orderId, packPrice, allocatedAmount, usedallocated,
+            `SELECT id, orderId, packPrice, allPackPrice, allocatedAmount, usedallocated,
                     ordCount, remainOrdCount, grpStatus, allSheduleDates
              FROM ordersubcriptions
              WHERE orderId = ?
@@ -949,7 +949,7 @@ const resolveOrderTypeAndPricingWithTransaction = async (
             throw new Error(`Subscription record not found for order ${orderId}`);
         }
         const subRow = subRows[0];
-        const packPrice = round2(parseFloat(subRow.packPrice) || 0);
+        const packPrice = round2(parseFloat(subRow.allPackPrice ?? subRow.packPrice) || 0);
         const alloc = resolveSubscriptionPaymentAllocation({
             packPrice,
             priorOrders: priorPoRows,
@@ -1370,7 +1370,7 @@ exports.createProcessOrderWithTransactionDao = (
                          SET
                              usedallocated = GREATEST(
                                  0,
-                                 COALESCE(usedallocated, 0) - COALESCE(packPrice, 0)
+                                 COALESCE(usedallocated, 0) - COALESCE(allPackPrice, packPrice, 0)
                              ),
                              remainOrdCount = GREATEST(
                                  0,
@@ -1386,7 +1386,7 @@ exports.createProcessOrderWithTransactionDao = (
                          SET
                              usedallocated = GREATEST(
                                  0,
-                                 usedallocated - COALESCE(packPrice, 0)
+                                 usedallocated - COALESCE(allPackPrice, packPrice, 0)
                              )
                          WHERE orderId = ?
                            AND usedallocated IS NOT NULL`,
@@ -1595,6 +1595,7 @@ exports.createOrderSubscriptionWithTransactionDao = (
             allocatedAmount = null,
             usedallocated = null,
             packPrice = null,
+            allPackPrice = null,
             ordCount = 0,
             remainOrdCount = 0,
             grpStatus = "Active",
@@ -1609,8 +1610,8 @@ exports.createOrderSubscriptionWithTransactionDao = (
 
         const sql = `
             INSERT INTO ordersubcriptions (
-                orderId, lastSheduleDate, allSheduleDates, allocatedAmount, usedallocated, packPrice, ordCount, remainOrdCount, grpStatus
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                orderId, lastSheduleDate, allSheduleDates, allocatedAmount, usedallocated, packPrice, allPackPrice, ordCount, remainOrdCount, grpStatus
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `;
         const values = [
             orderId,
@@ -1624,6 +1625,9 @@ exports.createOrderSubscriptionWithTransactionDao = (
                 : null,
             packPrice !== null && packPrice !== undefined
                 ? parseFloat(packPrice)
+                : null,
+            allPackPrice !== null && allPackPrice !== undefined
+                ? parseFloat(allPackPrice)
                 : null,
             Math.max(0, parseInt(ordCount, 10) || 0),
             Math.max(0, parseInt(remainOrdCount, 10) || 0),
@@ -4187,7 +4191,7 @@ const loadSubscriptionDelivery = async (promiseDb, { orderId, sheduleDate, userI
 
     const [orderRows] = await promiseDb.query(
         `SELECT o.id, o.userId, o.ordType, o.isPackage, o.delivaryMethod, o.sheduleTime, o.sheduleType,
-                os.id AS subscriptionId, os.packPrice, os.allocatedAmount, os.usedallocated,
+                os.id AS subscriptionId, os.packPrice, os.allPackPrice, os.allocatedAmount, os.usedallocated,
                 os.remainOrdCount, os.grpStatus, os.allSheduleDates
          FROM collection_officer.orders o
          LEFT JOIN collection_officer.ordersubcriptions os ON os.orderId = o.id
@@ -4349,8 +4353,8 @@ exports.getSubscriptionDeliveryConfirmationDao = async ({
                   paymentMethod: "Card",
                   isPaid: 1,
                   creditPaid: 0,
-                  moneyPaid: parseFloat(orderMeta.packPrice ?? orderDetails?.fullTotal ?? 0) || 0,
-                  amount: parseFloat(orderMeta.packPrice ?? orderDetails?.fullTotal ?? 0) || 0,
+                  moneyPaid: parseFloat(orderMeta.allPackPrice ?? orderMeta.packPrice ?? orderDetails?.fullTotal ?? 0) || 0,
+                  amount: parseFloat(orderMeta.allPackPrice ?? orderMeta.packPrice ?? orderDetails?.fullTotal ?? 0) || 0,
               }
             : {
                   isPaid: 0,
