@@ -204,6 +204,29 @@ exports.removePackageFromCartDao = (cartId, packageId) => {
 };
 
 /**
+ * Remove multiple package items from a cart
+ */
+exports.removePackagesFromCartDao = (cartId, packageIds) => {
+  return new Promise((resolve, reject) => {
+    const cleanIds = [
+      ...new Set(
+        (Array.isArray(packageIds) ? packageIds : [])
+          .map((id) => Number(id))
+          .filter((id) => Number.isInteger(id) && id > 0),
+      ),
+    ];
+    if (!cartId || cleanIds.length === 0) {
+      return resolve({ affectedRows: 0 });
+    }
+    const sql = `DELETE FROM cartpackage WHERE cartId = ? AND packageId IN (?)`;
+    db.collectionofficer.query(sql, [cartId, cleanIds], (err, results) => {
+      if (err) return reject(err);
+      resolve(results);
+    });
+  });
+};
+
+/**
  * Remove product item across all carts belonging to a user
  */
 exports.removeProductFromUserCartsDao = (userId, productId) => {
