@@ -1703,7 +1703,7 @@ exports.cancelOrderDao = async ({ orderId, processOrderId, userId }) => {
             // Read-only lock to confirm subscription upfront allocation without mutating usedallocated/remainOrdCount
             const subRows = await run(
                 connection,
-                `SELECT packPrice, allocatedAmount, usedallocated
+                `SELECT packPrice, allPackPrice, allocatedAmount, usedallocated
                  FROM ordersubcriptions
                  WHERE orderId = ?
                  LIMIT 1
@@ -1717,7 +1717,7 @@ exports.cancelOrderDao = async ({ orderId, processOrderId, userId }) => {
             ) {
                 subAllocatedPackPrice = Math.max(
                     0,
-                    parseFloat(subRow.packPrice) || 0,
+                    parseFloat(subRow.allPackPrice ?? subRow.packPrice) || 0,
                 );
             }
         }
@@ -1993,6 +1993,21 @@ exports.confirmOrderWithLivePricesDao = async ({
                     );
                 }
 
+                const isPickupOrd =
+                    String(ordMeta.delivaryMethod || "").trim().toUpperCase() === "PICKUP";
+                let shouldWaiveDelivery =
+                    reqDeliveryCharge !== null &&
+                    reqDeliveryCharge !== undefined &&
+                    Number(reqDeliveryCharge) === 0;
+                if (!isSubOrd && !isPickupOrd && !shouldWaiveDelivery) {
+                    const subMatch = await orderDao.checkConfirmedSubscriptionOnDateDao(
+                        ordMeta.userId,
+                        targetYmd,
+                        connection,
+                    );
+                    shouldWaiveDelivery = Boolean(subMatch?.hasConfirmedSubscription);
+                }
+
                 const created = await orderDao.createProcessOrderWithTransactionDao(
                     connection,
                     {
@@ -2015,6 +2030,7 @@ exports.confirmOrderWithLivePricesDao = async ({
                                 deliveryCharge: 0,
                             }
                             : {
+                                ...(shouldWaiveDelivery ? { deliveryCharge: 0 } : {}),
                                 ...(isPaid !== null && isPaid !== undefined
                                     ? { isPaid: Number(isPaid) }
                                     : {}),
@@ -2162,35 +2178,21 @@ exports.confirmOrderWithLivePricesDao = async ({
         const isDeliveryMethod =
             String(po.delivaryMethod || "").trim().toUpperCase() === "DELIVERY";
         if (!isSubscriptionOrder && isDeliveryMethod && po.sheduleDate && po.userId) {
-            const subMatchRows = await q(
+            const subMatch = await orderDao.checkConfirmedSubscriptionOnDateDao(
+                po.userId,
+                po.sheduleDate,
                 connection,
-                `SELECT po2.id
-                 FROM processorders po2
-                 INNER JOIN orders o2 ON o2.id = po2.orderId
-                 INNER JOIN processorders cur ON cur.id = ?
-                 WHERE o2.userId = ?
-                   AND LOWER(TRIM(COALESCE(o2.ordType, ''))) IN ('subcription', 'subscription')
-                   AND LOWER(TRIM(COALESCE(po2.status, ''))) = 'ordered'
-                   AND COALESCE(po2.isConfirmed, 0) = 1
-                   AND DATE(po2.sheduleDate) = DATE(cur.sheduleDate)
-                 LIMIT 1`,
-                [poId, po.userId],
             );
-            hasSameDaySubscriptionFreeDelivery =
-                Array.isArray(subMatchRows) && subMatchRows.length > 0;
+            hasSameDaySubscriptionFreeDelivery = Boolean(
+                subMatch?.hasConfirmedSubscription,
+            );
         }
 
         const rawDeliveryCharge =
             po.curDlvrCharge != null && po.curDlvrCharge !== ""
                 ? po.curDlvrCharge
                 : po.deliveryCharge;
-        const requestedZeroDelivery =
-            reqDeliveryCharge !== null &&
-            reqDeliveryCharge !== undefined &&
-            Number(reqDeliveryCharge) === 0;
-        const waiveDeliveryForSameDaySub =
-            hasSameDaySubscriptionFreeDelivery &&
-            (requestedZeroDelivery || reqDeliveryCharge == null);
+        const waiveDeliveryForSameDaySub = hasSameDaySubscriptionFreeDelivery;
         const deliveryCharge =
             isFreeDeliveryCoupon || waiveDeliveryForSameDaySub
                 ? 0
@@ -2386,12 +2388,23 @@ exports.confirmOrderWithLivePricesDao = async ({
                 `UPDATE ordersubcriptions
                  SET usedallocated = GREATEST(
                      0,
-                     usedallocated - COALESCE(packPrice, 0)
+                     usedallocated - COALESCE(allPackPrice, packPrice, 0)
                  )
                  WHERE orderId = ?
                    AND usedallocated IS NOT NULL
                    AND allocatedAmount IS NOT NULL
                    AND usedallocated = allocatedAmount`,
+                [po.actualOrderId],
+            );
+        }
+
+        // Reduce remainOrdCount when an unconfirmed Regular Recurring delivery transitions 0 -> 1
+        if (!wasConfirmed && !isSubscriptionOrder) {
+            await q(
+                connection,
+                `UPDATE ordersubcriptions
+                 SET remainOrdCount = GREATEST(0, COALESCE(remainOrdCount, 0) - 1)
+                 WHERE orderId = ?`,
                 [po.actualOrderId],
             );
         }
@@ -2711,7 +2724,7 @@ exports.cancelOrderBeforeConfirmDao = async ({
         if (isSubscriptionOrder) {
             const subRows = await run(
                 connection,
-                `SELECT packPrice, allocatedAmount, usedallocated
+                `SELECT packPrice, allPackPrice, allocatedAmount, usedallocated
                  FROM ordersubcriptions
                  WHERE orderId = ?
                  LIMIT 1
@@ -2725,7 +2738,7 @@ exports.cancelOrderBeforeConfirmDao = async ({
             ) {
                 subAllocatedPackPrice = Math.max(
                     0,
-                    parseFloat(subRow.packPrice) || 0,
+                    parseFloat(subRow.allPackPrice ?? subRow.packPrice) || 0,
                 );
             }
         }
@@ -2748,6 +2761,17 @@ exports.cancelOrderBeforeConfirmDao = async ({
 
         if (cancelResult.affectedRows === 0) {
             throw new Error("Order is already cancelled");
+        }
+
+        // Reduce remainOrdCount for unconfirmed Regular Recurring orders
+        if (!isSubscriptionOrder) {
+            await run(
+                connection,
+                `UPDATE ordersubcriptions
+                 SET remainOrdCount = GREATEST(0, COALESCE(remainOrdCount, 0) - 1)
+                 WHERE orderId = ?`,
+                [actualOrderId],
+            );
         }
 
         // 4. Refund the credit part to marketplaceusers.creditBalance
