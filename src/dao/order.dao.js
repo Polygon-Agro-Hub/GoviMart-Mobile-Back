@@ -1016,21 +1016,32 @@ const resolveOrderTypeAndPricingWithTransaction = async (
     if (deliveryCharge !== null && deliveryCharge !== undefined) {
         resolvedDeliveryCharge = round2(parseFloat(deliveryCharge) || 0);
     } else if (!isPickup) {
-        const dcRows = await queryWithTx(
-            connection,
-            `SELECT d.charge
-             FROM deliverycharge d
-             WHERE LOWER(d.city) = LOWER(COALESCE(
-                 (SELECT oh.city FROM orderhouse oh WHERE oh.orderId = ? LIMIT 1),
-                 (SELECT oa.city FROM orderapartment oa WHERE oa.orderId = ? LIMIT 1)
-             ))
-             LIMIT 1`,
-            [orderId, orderId],
-        );
-        if (dcRows && dcRows.length > 0 && dcRows[0]?.charge != null) {
-            resolvedDeliveryCharge = round2(parseFloat(dcRows[0].charge) || 0);
-        } else if (sourcePo) {
-            resolvedDeliveryCharge = round2(parseFloat(sourcePo.deliveryCharge) || 0);
+        const subMatch = processOrderData?.sheduleDate
+            ? await checkConfirmedSubscriptionOnDateDao(
+                  orderRow.userId,
+                  processOrderData.sheduleDate,
+                  connection,
+              )
+            : null;
+        if (subMatch?.hasConfirmedSubscription) {
+            resolvedDeliveryCharge = 0;
+        } else {
+            const dcRows = await queryWithTx(
+                connection,
+                `SELECT d.charge
+                 FROM deliverycharge d
+                 WHERE LOWER(d.city) = LOWER(COALESCE(
+                     (SELECT oh.city FROM orderhouse oh WHERE oh.orderId = ? LIMIT 1),
+                     (SELECT oa.city FROM orderapartment oa WHERE oa.orderId = ? LIMIT 1)
+                 ))
+                 LIMIT 1`,
+                [orderId, orderId],
+            );
+            if (dcRows && dcRows.length > 0 && dcRows[0]?.charge != null) {
+                resolvedDeliveryCharge = round2(parseFloat(dcRows[0].charge) || 0);
+            } else if (sourcePo) {
+                resolvedDeliveryCharge = round2(parseFloat(sourcePo.deliveryCharge) || 0);
+            }
         }
     }
 
@@ -1389,12 +1400,18 @@ exports.createProcessOrderWithTransactionDao = (
                         connection,
                         `UPDATE ordersubcriptions
                          SET
-                             usedallocated = GREATEST(
+                             usedallocated = CASE
+                                 WHEN usedallocated IS NOT NULL THEN GREATEST(
+                                     0,
+                                     usedallocated - COALESCE(allPackPrice, packPrice, 0)
+                                 )
+                                 ELSE usedallocated
+                             END,
+                             remainOrdCount = GREATEST(
                                  0,
-                                 usedallocated - COALESCE(allPackPrice, packPrice, 0)
+                                 COALESCE(remainOrdCount, 0) - 1
                              )
-                         WHERE orderId = ?
-                           AND usedallocated IS NOT NULL`,
+                         WHERE orderId = ?`,
                         [orderId],
                     );
                 }
@@ -2223,7 +2240,7 @@ exports.getRetailOrderByIdDao = async (
                         INNER JOIN orders o ON o.id = po.orderId
                         INNER JOIN processorders cur ON cur.id = ?
                         WHERE o.userId = ?
-                          AND LOWER(TRIM(COALESCE(o.ordType, ''))) IN ('subcription', 'subscription')
+                          AND LOWER(TRIM(COALESCE(o.ordType, ''))) IN ('subcription', 'subscribtion', 'subscription')
                           AND LOWER(TRIM(COALESCE(po.status, ''))) = 'ordered'
                           AND COALESCE(po.isConfirmed, 0) = 1
                           AND DATE(po.sheduleDate) = DATE(cur.sheduleDate)
@@ -2237,7 +2254,7 @@ exports.getRetailOrderByIdDao = async (
                         FROM processorders po
                         INNER JOIN orders o ON o.id = po.orderId
                         WHERE o.userId = ?
-                          AND LOWER(TRIM(COALESCE(o.ordType, ''))) IN ('subcription', 'subscription')
+                          AND LOWER(TRIM(COALESCE(o.ordType, ''))) IN ('subcription', 'subscribtion', 'subscription')
                           AND LOWER(TRIM(COALESCE(po.status, ''))) = 'ordered'
                           AND COALESCE(po.isConfirmed, 0) = 1
                           AND DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') = DATE_FORMAT(?, '%Y-%m-%d')
@@ -4171,8 +4188,7 @@ async function getLatestScheduleDateForUser(userId) {
     return null;
 }
 
-async function checkConfirmedSubscriptionOnDateDao(userId, scheduleDate) {
-    const promiseDb = db.collectionofficer.promise();
+async function checkConfirmedSubscriptionOnDateDao(userId, scheduleDate, connection = null) {
     const dateStr = formatDateYmd(scheduleDate);
     if (!userId || !dateStr) {
         return {
@@ -4183,8 +4199,7 @@ async function checkConfirmedSubscriptionOnDateDao(userId, scheduleDate) {
         };
     }
 
-    const [rows] = await promiseDb.query(
-        `
+    const sql = `
         SELECT
             o.id AS orderId,
             po.id AS processOrderId,
@@ -4196,14 +4211,16 @@ async function checkConfirmedSubscriptionOnDateDao(userId, scheduleDate) {
         INNER JOIN collection_officer.orders o ON o.id = po.orderId
         WHERE o.userId = ?
           AND LOWER(TRIM(COALESCE(o.ordType, ''))) IN ('subscription', 'subscribtion', 'subcription')
-          AND po.status = 'Ordered'
+          AND LOWER(TRIM(COALESCE(po.status, ''))) = 'ordered'
           AND COALESCE(po.isConfirmed, 0) = 1
           AND DATE(po.sheduleDate) = DATE(?)
         ORDER BY po.id DESC
         LIMIT 1
-        `,
-        [userId, dateStr],
-    );
+    `;
+
+    const rows = connection
+        ? await queryWithTx(connection, sql, [userId, dateStr])
+        : (await db.collectionofficer.promise().query(sql, [userId, dateStr]))[0];
 
     if (!rows || rows.length === 0) {
         return {
@@ -4384,6 +4401,11 @@ exports.getSubscriptionDeliveryConfirmationDao = async ({
               ) || 0,
           );
 
+    const sameDaySubMatch =
+        !isSub && !isPickup
+            ? await checkConfirmedSubscriptionOnDateDao(userId, sheduleDate)
+            : null;
+
     const previewOrder = {
         ...orderDetails,
         id: Number(orderId),
@@ -4401,6 +4423,10 @@ exports.getSubscriptionDeliveryConfirmationDao = async ({
         couponValue: 0,
         curDlvrCharge: null,
         deliveryCharge: resolvedDeliveryCharge,
+        hasSameDaySubscriptionFreeDelivery: Boolean(
+            sameDaySubMatch?.hasConfirmedSubscription,
+        ),
+        matchedSubscriptionDate: sameDaySubMatch?.sheduleDate || null,
         buyerType: buyerType || "Retail",
         ...(isSub
             ? {

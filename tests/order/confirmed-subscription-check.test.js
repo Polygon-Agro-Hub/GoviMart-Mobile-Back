@@ -33,7 +33,7 @@ describe("checkConfirmedSubscriptionOnDateDao", () => {
 
     expect(queryMock).toHaveBeenCalledTimes(1);
     const [sql, params] = queryMock.mock.calls[0];
-    expect(sql).toContain("po.status = 'Ordered'");
+    expect(sql).toContain("LOWER(TRIM(COALESCE(po.status, ''))) = 'ordered'");
     expect(sql).toContain("COALESCE(po.isConfirmed, 0) = 1");
     expect(sql).toContain("IN ('subscription', 'subscribtion', 'subcription')");
     expect(params).toEqual([745, "2026-10-14"]);

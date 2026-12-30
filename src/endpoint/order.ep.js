@@ -444,13 +444,20 @@ exports.checkCouponAvalability = async (req, res) => {
             discount = (applicableTotal * couponData.percentage) / 100;
         } else if (couponData.type === "Fixed Amount") {
             const rawFixDiscount = parseFloat(couponData.fixDiscount) || 0;
-            const effectiveFixDiscount = packageOnly
-                ? Math.min(rawFixDiscount, applicableTotal)
-                : rawFixDiscount;
             if (couponData.checkLimit === 1 && applicableTotal < couponData.priceLimit) {
                 return minPurchaseError();
             }
-            discount = effectiveFixDiscount;
+            const label = eligibility.isVoucher ? "voucher" : "coupon";
+            if (rawFixDiscount >= applicableTotal) {
+                return res.status(400).json({
+                    status: false,
+                    message: packageOnly
+                        ? `Package total must be greater than the ${label} value.`
+                        : `Order total must be greater than the ${label} value.`,
+                    discount: 0,
+                });
+            }
+            discount = rawFixDiscount;
         } else if (isFreeDeliveryCoupon) {
             if (couponData.checkLimit === 1 && applicableTotal < couponData.priceLimit) {
                 return minPurchaseError();
@@ -475,6 +482,9 @@ exports.checkCouponAvalability = async (req, res) => {
             discountFormatted: formatPrice(discount),
             type: couponData.type,
             code: couponData.code,
+            fixDiscount: parseFloat(couponData.fixDiscount) || 0,
+            checkLimit: couponData.checkLimit,
+            priceLimit: couponData.priceLimit,
             isStackable: Boolean(eligibility.isSelling),
         });
     } catch (err) {
@@ -1089,6 +1099,8 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     const fmt = (n) =>
                         Number(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
                     let serverCouponValueCents = 0;
+                    let remainingOrderCents = Math.round(calculatedDiscountedItemsTotal * 100);
+                    let remainingPackageCents = Math.round(calculatedPackagesTotal * 100);
 
                     for (let idx = 0; idx < requestedCoupons.length; idx++) {
                         const reqCoupon = requestedCoupons[idx];
@@ -1170,11 +1182,33 @@ exports.createOrder = asyncHandler(async (req, res) => {
                             resolvedAnyFreeDelivery = true;
                         } else if (couponRow.type === "Percentage") {
                             const pctVal = (applicableLimitBase * (Number(couponRow.percentage) || 0)) / 100;
-                            serverCouponValueCents += Math.round(pctVal * 100);
+                            const pctCents = Math.round(pctVal * 100);
+                            serverCouponValueCents += pctCents;
+                            remainingOrderCents = Math.max(0, remainingOrderCents - pctCents);
+                            if (packageOnlyCoupon) {
+                                remainingPackageCents = Math.max(0, remainingPackageCents - pctCents);
+                            }
                         } else if (couponRow.type === "Fixed Amount") {
                             const rawFix = parseFloat(couponRow.fixDiscount) || 0;
-                            const effFix = packageOnlyCoupon ? Math.min(rawFix, applicableLimitBase) : rawFix;
-                            serverCouponValueCents += Math.round(effFix * 100);
+                            const rawFixCents = Math.round(rawFix * 100);
+                            const applicableRemainingCents = packageOnlyCoupon
+                                ? Math.min(remainingPackageCents, remainingOrderCents)
+                                : remainingOrderCents;
+                            const label = couponCheck.isVoucher ? "voucher" : "coupon";
+                            if (rawFixCents >= applicableRemainingCents) {
+                                const couponErr = new Error(
+                                    packageOnlyCoupon
+                                        ? `Package total must be greater than the ${label} value.`
+                                        : `Order total must be greater than the ${label} value.`,
+                                );
+                                couponErr.code = "COUPON_INVALID";
+                                throw couponErr;
+                            }
+                            serverCouponValueCents += rawFixCents;
+                            remainingOrderCents = Math.max(0, remainingOrderCents - rawFixCents);
+                            if (packageOnlyCoupon) {
+                                remainingPackageCents = Math.max(0, remainingPackageCents - rawFixCents);
+                            }
                         }
 
                         resolvedCouponIds.push(couponRow.id);
