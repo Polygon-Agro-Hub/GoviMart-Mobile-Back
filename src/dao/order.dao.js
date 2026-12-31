@@ -1867,6 +1867,27 @@ exports.getDeliveryCitiesDao = () => {
     });
 };
 
+const resolveOrderHistoryDisplayTotal = (row) => {
+    const rawFullTotal = parseFloat(row.fullTotal || 0) || 0;
+    if (isSubscriptionOrdType(row.ordType)) {
+        return rawFullTotal;
+    }
+
+    const hasCurDlvr =
+        row.curDlvrCharge != null && String(row.curDlvrCharge).trim() !== "";
+    const rawCurDlvr = parseFloat(row.curDlvrCharge || 0);
+    const rawDelivery = parseFloat(row.deliveryCharge || 0) || 0;
+    const rawAmount = parseFloat(row.processOrderAmount || 0);
+
+    if (hasCurDlvr && Number.isFinite(rawCurDlvr)) {
+        return Math.max(0, rawFullTotal - rawDelivery + rawCurDlvr);
+    }
+    if (Number.isFinite(rawAmount) && rawAmount > 0) {
+        return rawAmount;
+    }
+    return rawFullTotal;
+};
+
 exports.getRetailOrderHistoryDao = async (userId) => {
     return new Promise((resolve, reject) => {
         if (!userId) {
@@ -1956,26 +1977,7 @@ exports.getRetailOrderHistoryDao = async (userId) => {
                             order.ordType,
                         );
                         const isSubscription = subscriptionType !== "One Time";
-                        const rawFullTotal = parseFloat(order.fullTotal || 0) || 0;
-                        let resolvedDisplayTotal = rawFullTotal;
-
-                        if (subscriptionType === "One Time") {
-                            const hasCurDlvr =
-                                order.curDlvrCharge != null &&
-                                String(order.curDlvrCharge).trim() !== "";
-                            const rawCurDlvr = parseFloat(order.curDlvrCharge || 0);
-                            const rawDelivery = parseFloat(order.deliveryCharge || 0) || 0;
-                            const rawAmount = parseFloat(order.processOrderAmount || 0);
-
-                            if (hasCurDlvr && Number.isFinite(rawCurDlvr)) {
-                                resolvedDisplayTotal = Math.max(
-                                    0,
-                                    rawFullTotal - rawDelivery + rawCurDlvr,
-                                );
-                            } else if (Number.isFinite(rawAmount) && rawAmount > 0) {
-                                resolvedDisplayTotal = rawAmount;
-                            }
-                        }
+                        const resolvedDisplayTotal = resolveOrderHistoryDisplayTotal(order);
 
                         const fullTotal = resolvedDisplayTotal.toFixed(2);
                         const resolvedPkgPrice = isSubscription && order.packageId
@@ -4650,6 +4652,9 @@ exports.getRecurringOrderDetailsDao = async (parentOrderId, userId) => {
                 po.status AS processStatus,
                 po.sheduleDate AS scheduleDate,
                 COALESCE(po.fullTotal, po.total, 0) AS fullTotal,
+                po.amount AS processOrderAmount,
+                po.deliveryCharge AS deliveryCharge,
+                po.curDlvrCharge AS curDlvrCharge,
                 o.createdAt AS createdAt
              FROM processorders po
              JOIN orders o ON o.id = po.orderId
@@ -4748,7 +4753,10 @@ exports.getRecurringOrderDetailsDao = async (parentOrderId, userId) => {
             invoiceNo: r.invoiceNo ? String(r.invoiceNo) : "N/A",
             processStatus: r.processStatus || "Pending",
             scheduleDate: r.scheduleDate || "N/A",
-            fullTotal: `Rs. ${parseFloat(r.fullTotal || 0).toFixed(2)}`,
+            fullTotal: `Rs. ${resolveOrderHistoryDisplayTotal({
+                ...r,
+                ordType: head.ordType,
+            }).toFixed(2)}`,
             createdAt: r.createdAt || "N/A",
         })),
     };
