@@ -1,4 +1,6 @@
 const db = require("../startup/database");
+const { isTestUserId } = require("../services/test-account.service.js");
+
 const { generateAndUploadQRCode } = require("../utils/qrCode.util");
 
 const round2 = (n) => Number((Number(n) || 0).toFixed(2));
@@ -185,17 +187,21 @@ const resolveSubscriptionPackagePrice = (
     if (!pkg) return null;
     const subscriptionType = resolveSubscriptionType(scheduleType, validityPeriod, ordType);
     const vp = parseInt(validityPeriod, 10);
+    const isAddon =
+        String(pkg.useOfPack || "").trim().toLowerCase() === "add-on";
 
-    if (subscriptionType === "Package") {
+    if (subscriptionType === "Package" && !isAddon) {
         let tierPrice = null;
         if (vp === 12 || vp === 13) tierPrice = pkg.quarterlyPrice;
         else if (vp === 26) tierPrice = pkg.halfYearPrice;
         else if (vp === 52) tierPrice = pkg.annualPrice;
         else tierPrice = pkg.packageFee;
 
-        if (tierPrice == null || tierPrice === "") return null;
-        const parsed = parseFloat(tierPrice);
-        return Number.isNaN(parsed) ? null : parsed;
+        const parsed =
+            tierPrice != null && tierPrice !== "" ? parseFloat(tierPrice) : NaN;
+        if (!Number.isNaN(parsed) && parsed > 0) {
+            return parsed;
+        }
     }
 
     if (pkg.packageFee == null || pkg.packageFee === "") return null;
@@ -750,14 +756,16 @@ exports.createOrderWithTransactionDao = (connection, orderData) => {
                     : JSON.stringify(daysToStore)
                 : null;
 
-        const insertOrder = (assignCoMCenId) => {
+        const insertOrder = async (assignCoMCenId) => {
+            const isTestOrder = (await isTestUserId(userId)) ? 1 : 0;
             const sql = `
                 INSERT INTO orders (
                     userId, orderApp, ordType, delivaryMethod, centerId, buildingType,
                     title, fullName, phonecode1, phone1, phonecode2, phone2,
                     sheduleType, validityPeriod, selectedDays, sheduleTime,
-                    isPackage, isFinalizeImdt, latitude, longitude, assignCoMCenId
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    isPackage, isFinalizeImdt, latitude, longitude, assignCoMCenId,
+                    isTestOrder
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `;
             const values = [
                 userId,
@@ -781,6 +789,7 @@ exports.createOrderWithTransactionDao = (connection, orderData) => {
                 latitude ? parseFloat(latitude) : null,
                 longitude ? parseFloat(longitude) : null,
                 assignCoMCenId,
+                isTestOrder,
             ];
             connection.query(sql, values, (err, results) => {
                 if (err) return reject(err);
@@ -930,10 +939,10 @@ const resolveOrderTypeAndPricingWithTransaction = async (
     const isSub = isSubscriptionOrdType(orderRow.ordType);
 
     if (isSub) {
-        // Subscription order: lock ordersubcriptions and use packPrice + subscription allocation
+        // Subscription order: lock ordersubcriptions and use allPackPrice (fallback packPrice) + subscription allocation
         const subRows = await queryWithTx(
             connection,
-            `SELECT id, orderId, packPrice, allocatedAmount, usedallocated,
+            `SELECT id, orderId, packPrice, allPackPrice, allocatedAmount, usedallocated,
                     ordCount, remainOrdCount, grpStatus, allSheduleDates
              FROM ordersubcriptions
              WHERE orderId = ?
@@ -945,7 +954,7 @@ const resolveOrderTypeAndPricingWithTransaction = async (
             throw new Error(`Subscription record not found for order ${orderId}`);
         }
         const subRow = subRows[0];
-        const packPrice = round2(parseFloat(subRow.packPrice) || 0);
+        const packPrice = round2(parseFloat(subRow.allPackPrice ?? subRow.packPrice) || 0);
         const alloc = resolveSubscriptionPaymentAllocation({
             packPrice,
             priorOrders: priorPoRows,
@@ -1007,21 +1016,32 @@ const resolveOrderTypeAndPricingWithTransaction = async (
     if (deliveryCharge !== null && deliveryCharge !== undefined) {
         resolvedDeliveryCharge = round2(parseFloat(deliveryCharge) || 0);
     } else if (!isPickup) {
-        const dcRows = await queryWithTx(
-            connection,
-            `SELECT d.charge
-             FROM deliverycharge d
-             WHERE LOWER(d.city) = LOWER(COALESCE(
-                 (SELECT oh.city FROM orderhouse oh WHERE oh.orderId = ? LIMIT 1),
-                 (SELECT oa.city FROM orderapartment oa WHERE oa.orderId = ? LIMIT 1)
-             ))
-             LIMIT 1`,
-            [orderId, orderId],
-        );
-        if (dcRows && dcRows.length > 0 && dcRows[0]?.charge != null) {
-            resolvedDeliveryCharge = round2(parseFloat(dcRows[0].charge) || 0);
-        } else if (sourcePo) {
-            resolvedDeliveryCharge = round2(parseFloat(sourcePo.deliveryCharge) || 0);
+        const subMatch = processOrderData?.sheduleDate
+            ? await checkConfirmedSubscriptionOnDateDao(
+                  orderRow.userId,
+                  processOrderData.sheduleDate,
+                  connection,
+              )
+            : null;
+        if (subMatch?.hasConfirmedSubscription) {
+            resolvedDeliveryCharge = 0;
+        } else {
+            const dcRows = await queryWithTx(
+                connection,
+                `SELECT d.charge
+                 FROM deliverycharge d
+                 WHERE LOWER(d.city) = LOWER(COALESCE(
+                     (SELECT oh.city FROM orderhouse oh WHERE oh.orderId = ? LIMIT 1),
+                     (SELECT oa.city FROM orderapartment oa WHERE oa.orderId = ? LIMIT 1)
+                 ))
+                 LIMIT 1`,
+                [orderId, orderId],
+            );
+            if (dcRows && dcRows.length > 0 && dcRows[0]?.charge != null) {
+                resolvedDeliveryCharge = round2(parseFloat(dcRows[0].charge) || 0);
+            } else if (sourcePo) {
+                resolvedDeliveryCharge = round2(parseFloat(sourcePo.deliveryCharge) || 0);
+            }
         }
     }
 
@@ -1366,7 +1386,7 @@ exports.createProcessOrderWithTransactionDao = (
                          SET
                              usedallocated = GREATEST(
                                  0,
-                                 COALESCE(usedallocated, 0) - COALESCE(packPrice, 0)
+                                 COALESCE(usedallocated, 0) - COALESCE(allPackPrice, packPrice, 0)
                              ),
                              remainOrdCount = GREATEST(
                                  0,
@@ -1380,12 +1400,18 @@ exports.createProcessOrderWithTransactionDao = (
                         connection,
                         `UPDATE ordersubcriptions
                          SET
-                             usedallocated = GREATEST(
+                             usedallocated = CASE
+                                 WHEN usedallocated IS NOT NULL THEN GREATEST(
+                                     0,
+                                     usedallocated - COALESCE(allPackPrice, packPrice, 0)
+                                 )
+                                 ELSE usedallocated
+                             END,
+                             remainOrdCount = GREATEST(
                                  0,
-                                 usedallocated - COALESCE(packPrice, 0)
+                                 COALESCE(remainOrdCount, 0) - 1
                              )
-                         WHERE orderId = ?
-                           AND usedallocated IS NOT NULL`,
+                         WHERE orderId = ?`,
                         [orderId],
                     );
                 }
@@ -1591,6 +1617,7 @@ exports.createOrderSubscriptionWithTransactionDao = (
             allocatedAmount = null,
             usedallocated = null,
             packPrice = null,
+            allPackPrice = null,
             ordCount = 0,
             remainOrdCount = 0,
             grpStatus = "Active",
@@ -1605,8 +1632,8 @@ exports.createOrderSubscriptionWithTransactionDao = (
 
         const sql = `
             INSERT INTO ordersubcriptions (
-                orderId, lastSheduleDate, allSheduleDates, allocatedAmount, usedallocated, packPrice, ordCount, remainOrdCount, grpStatus
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                orderId, lastSheduleDate, allSheduleDates, allocatedAmount, usedallocated, packPrice, allPackPrice, ordCount, remainOrdCount, grpStatus
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `;
         const values = [
             orderId,
@@ -1620,6 +1647,9 @@ exports.createOrderSubscriptionWithTransactionDao = (
                 : null,
             packPrice !== null && packPrice !== undefined
                 ? parseFloat(packPrice)
+                : null,
+            allPackPrice !== null && allPackPrice !== undefined
+                ? parseFloat(allPackPrice)
                 : null,
             Math.max(0, parseInt(ordCount, 10) || 0),
             Math.max(0, parseInt(remainOrdCount, 10) || 0),
@@ -1842,6 +1872,27 @@ exports.getDeliveryCitiesDao = () => {
     });
 };
 
+const resolveOrderHistoryDisplayTotal = (row) => {
+    const rawFullTotal = parseFloat(row.fullTotal || 0) || 0;
+    if (isSubscriptionOrdType(row.ordType)) {
+        return rawFullTotal;
+    }
+
+    const hasCurDlvr =
+        row.curDlvrCharge != null && String(row.curDlvrCharge).trim() !== "";
+    const rawCurDlvr = parseFloat(row.curDlvrCharge || 0);
+    const rawDelivery = parseFloat(row.deliveryCharge || 0) || 0;
+    const rawAmount = parseFloat(row.processOrderAmount || 0);
+
+    if (hasCurDlvr && Number.isFinite(rawCurDlvr)) {
+        return Math.max(0, rawFullTotal - rawDelivery + rawCurDlvr);
+    }
+    if (Number.isFinite(rawAmount) && rawAmount > 0) {
+        return rawAmount;
+    }
+    return rawFullTotal;
+};
+
 exports.getRetailOrderHistoryDao = async (userId) => {
     return new Promise((resolve, reject) => {
         if (!userId) {
@@ -1865,6 +1916,9 @@ exports.getRetailOrderHistoryDao = async (userId) => {
                 o.selectedDays AS selectedDays,
                 COALESCE(po.discount, 0) AS orderDiscount,
                 COALESCE(po.fullTotal, po.total, 0) AS fullTotal,
+                po.amount AS processOrderAmount,
+                po.deliveryCharge AS deliveryCharge,
+                po.curDlvrCharge AS curDlvrCharge,
                 po.invNo AS invoiceNo,
                 po.status AS processStatus,
                 po.isFinalized,
@@ -1875,6 +1929,7 @@ exports.getRetailOrderHistoryDao = async (userId) => {
                 os.usedallocated AS usedallocated,
                 mp.id AS packageId,
                 mp.displayName AS packageName,
+                mp.useOfPack AS useOfPack,
                 mp.packageFee AS packageFee,
                 mp.quarterlyPrice AS quarterlyPrice,
                 mp.halfYearPrice AS halfYearPrice,
@@ -1900,64 +1955,179 @@ exports.getRetailOrderHistoryDao = async (userId) => {
             }
 
             try {
-                const normalizedOrders = (orders || []).map((order) => {
-                    const fullTotal = parseFloat(order.fullTotal || 0).toFixed(2);
-                    const subscriptionType = resolveSubscriptionType(
-                        order.scheduleType,
-                        order.validityPeriod,
-                        order.ordType,
-                    );
-                    const isSubscription = subscriptionType !== "One Time";
-                    const resolvedPkgPrice = isSubscription && order.packageId
-                        ? resolveSubscriptionPackagePrice(order, {
-                            validityPeriod: order.validityPeriod,
-                            ordType: order.ordType,
-                            scheduleType: order.scheduleType,
-                        })
-                        : null;
+                const subParentIds = Array.from(
+                    new Set(
+                        (orders || [])
+                            .filter((o) => {
+                                const st = resolveSubscriptionType(
+                                    o.scheduleType,
+                                    o.validityPeriod,
+                                    o.ordType,
+                                );
+                                return (
+                                    st === "Package" ||
+                                    (st !== "One Time" && Number(o.isPackage) === 1)
+                                );
+                            })
+                            .map((o) => o.parentOrderId)
+                            .filter(Boolean),
+                    ),
+                );
 
-                    return {
-                        // processorders.id (falls back to orders.id if no processorders row yet)
-                        orderId: String(order.orderId ?? order.parentOrderId),
-                        // orders.id
-                        parentOrderId: String(order.parentOrderId),
-                        ordType: order.ordType || "Regular",
-                        invoiceNo: order.invoiceNo ? String(order.invoiceNo) : "N/A",
-                        scheduleDate: order.scheduleDate || "N/A",
-                        scheduleTime: order.scheduleTime || "N/A",
-                        delivaryMethod: order.delivaryMethod || "N/A",
-                        fullTotal: `Rs. ${fullTotal}`,
-                        createdAt: order.createdAt || "N/A",
-                        processStatus: order.processStatus || "Pending",
+                const buildNormalizedOrders = (pkgRowsByParentId) => {
+                    const normalizedOrders = (orders || []).map((order) => {
+                        const subscriptionType = resolveSubscriptionType(
+                            order.scheduleType,
+                            order.validityPeriod,
+                            order.ordType,
+                        );
+                        const isSubscription = subscriptionType !== "One Time";
+                        const resolvedDisplayTotal = resolveOrderHistoryDisplayTotal(order);
 
-                        // ---- subscription info ----
-                        scheduleType: order.scheduleType || "One Time",
-                        subscriptionType, // "One Time" | "Recurring" | "Package"
-                        groupStatus: isSubscription ? order.grpStatus || "Active" : null,
-                        validityPeriod: order.validityPeriod
-                            ? parseInt(order.validityPeriod, 10)
-                            : null,
-                        plan: isSubscription
-                            ? buildPlanLabel(subscriptionType, order.validityPeriod)
-                            : null,
-                        selectedDays: isSubscription
-                            ? parseSelectedDays(order.selectedDays)
-                            : [],
-                        ordersUntil: order.lastSheduleDate || null,
-                        remainOrdCount:
-                            order.remainOrdCount != null
-                                ? parseInt(order.remainOrdCount, 10)
+                        const fullTotal = resolvedDisplayTotal.toFixed(2);
+                        const resolvedPkgPrice = isSubscription && order.packageId
+                            ? resolveSubscriptionPackagePrice(order, {
+                                validityPeriod: order.validityPeriod,
+                                ordType: order.ordType,
+                                scheduleType: order.scheduleType,
+                            })
+                            : null;
+
+                        let mainPackageId = order.packageId != null ? Number(order.packageId) : null;
+                        let mainPackageName = isSubscription ? (order.packageName || null) : null;
+                        let mainPackagePrice = resolvedPkgPrice;
+                        let addOnCount = 0;
+                        let addOnTotalPrice = 0;
+                        let perOrderPackageTotal = resolvedPkgPrice;
+
+                        const groupPkgs = pkgRowsByParentId[String(order.parentOrderId)] || [];
+                        if (isSubscription && groupPkgs.length > 0) {
+                            let foundMain = false;
+                            let mainPriceAcc = 0;
+
+                            groupPkgs.forEach((p) => {
+                                const qty = parseInt(p.qty, 10) || 1;
+                                const unitPrice = resolveSubscriptionPackagePrice(p, {
+                                    validityPeriod: order.validityPeriod,
+                                    ordType: order.ordType,
+                                    scheduleType: order.scheduleType,
+                                });
+                                const lineTotal = round2((unitPrice != null ? unitPrice : 0) * qty);
+                                const isAddon =
+                                    String(p.useOfPack || "").trim().toLowerCase() === "add-on";
+
+                                if (isAddon) {
+                                    addOnCount += qty;
+                                    addOnTotalPrice = round2(addOnTotalPrice + lineTotal);
+                                } else {
+                                    if (!foundMain) {
+                                        foundMain = true;
+                                        mainPackageId = p.packageId != null ? Number(p.packageId) : mainPackageId;
+                                        mainPackageName = p.packageName || mainPackageName;
+                                    }
+                                    mainPriceAcc = round2(mainPriceAcc + lineTotal);
+                                }
+                            });
+
+                            if (foundMain) {
+                                mainPackagePrice = mainPriceAcc;
+                            }
+                            perOrderPackageTotal = round2((mainPackagePrice || 0) + addOnTotalPrice);
+                        }
+
+                        return {
+                            // processorders.id (falls back to orders.id if no processorders row yet)
+                            orderId: String(order.orderId ?? order.parentOrderId),
+                            // orders.id
+                            parentOrderId: String(order.parentOrderId),
+                            ordType: order.ordType || "Regular",
+                            invoiceNo: order.invoiceNo ? String(order.invoiceNo) : "N/A",
+                            scheduleDate: order.scheduleDate || "N/A",
+                            scheduleTime: order.scheduleTime || "N/A",
+                            delivaryMethod: order.delivaryMethod || "N/A",
+                            fullTotal: `Rs. ${fullTotal}`,
+                            createdAt: order.createdAt || "N/A",
+                            processStatus: order.processStatus || "Pending",
+
+                            // ---- subscription info ----
+                            scheduleType: order.scheduleType || "One Time",
+                            subscriptionType, // "One Time" | "Recurring" | "Package"
+                            groupStatus: isSubscription ? order.grpStatus || "Active" : null,
+                            validityPeriod: order.validityPeriod
+                                ? parseInt(order.validityPeriod, 10)
                                 : null,
-                        packageId: order.packageId != null ? Number(order.packageId) : null,
-                        packageName: isSubscription ? (order.packageName || null) : null,
-                        packagePrice:
-                            resolvedPkgPrice != null
-                                ? resolvedPkgPrice.toFixed(2)
+                            plan: isSubscription
+                                ? buildPlanLabel(subscriptionType, order.validityPeriod)
                                 : null,
-                    };
+                            selectedDays: isSubscription
+                                ? parseSelectedDays(order.selectedDays)
+                                : [],
+                            ordersUntil: order.lastSheduleDate || null,
+                            remainOrdCount:
+                                order.remainOrdCount != null
+                                    ? parseInt(order.remainOrdCount, 10)
+                                    : null,
+                            packageId: mainPackageId,
+                            packageName: mainPackageName,
+                            packagePrice:
+                                mainPackagePrice != null
+                                    ? mainPackagePrice.toFixed(2)
+                                    : null,
+                            perOrderPackageTotal:
+                                isSubscription && perOrderPackageTotal != null
+                                    ? perOrderPackageTotal.toFixed(2)
+                                    : null,
+                            addOnCount: isSubscription ? addOnCount : 0,
+                            addOnTotalPrice: isSubscription
+                                ? addOnTotalPrice.toFixed(2)
+                                : "0.00",
+                        };
+                    });
+
+                    resolve(normalizedOrders);
+                };
+
+                if (subParentIds.length === 0) {
+                    return buildNormalizedOrders({});
+                }
+
+                const subPkgQuery = `
+                    SELECT
+                        po.orderId AS parentOrderId,
+                        op.packageId,
+                        COALESCE(op.qty, 1) AS qty,
+                        mp.displayName AS packageName,
+                        mp.useOfPack AS useOfPack,
+                        mp.packageFee AS packageFee,
+                        mp.quarterlyPrice AS quarterlyPrice,
+                        mp.halfYearPrice AS halfYearPrice,
+                        mp.annualPrice AS annualPrice
+                    FROM orderpackage op
+                    JOIN processorders po ON op.orderId = po.id
+                    JOIN marketplacepackages mp ON mp.id = op.packageId
+                    WHERE po.id IN (
+                        SELECT MIN(p2.id)
+                        FROM processorders p2
+                        JOIN orderpackage op2 ON op2.orderId = p2.id
+                        WHERE p2.orderId IN (?)
+                        GROUP BY p2.orderId
+                    )
+                    ORDER BY CASE WHEN mp.useOfPack = 'Add-on' THEN 1 ELSE 0 END, op.id ASC
+                `;
+
+                db.collectionofficer.query(subPkgQuery, [subParentIds], (pkgErr, pkgRows) => {
+                    if (pkgErr) {
+                        console.warn("⚠️ [getRetailOrderHistoryDao] subPkgQuery error:", pkgErr.message);
+                        return buildNormalizedOrders({});
+                    }
+                    const byParent = {};
+                    (pkgRows || []).forEach((row) => {
+                        const key = String(row.parentOrderId);
+                        if (!byParent[key]) byParent[key] = [];
+                        byParent[key].push(row);
+                    });
+                    buildNormalizedOrders(byParent);
                 });
-
-                resolve(normalizedOrders);
             } catch (e) {
                 reject("Error processing order history: " + e);
             }
@@ -1992,7 +2162,7 @@ exports.getRetailOrderByIdDao = async (
         p.creditPaid,
         p.moneyPaid,
         p.curDlvrCharge,
-        p.sheduleDate,
+        DATE_FORMAT(p.sheduleDate, '%Y-%m-%d') AS sheduleDate,
         p.packTime,
         p.outDlvrDate,
         CASE
@@ -2073,9 +2243,77 @@ exports.getRetailOrderByIdDao = async (
                     order.returnReason = order.returnNote;
                 }
 
-                // Attach hold history and then resolve
+                // Attach hold history + same-day confirmed subscription check, then resolve
+                const checkSameDaySubscription = (finalOrder) => {
+                    const isSub = isSubscriptionOrdType(finalOrder.ordType);
+                    const isDelivery =
+                        String(finalOrder.deliveryType || "").toUpperCase() === "DELIVERY";
+                    const schedRaw = finalOrder.sheduleDate || finalOrder.scheduleDate;
+
+                    if (isSub || !isDelivery || !schedRaw) {
+                        finalOrder.hasSameDaySubscriptionFreeDelivery = false;
+                        finalOrder.matchedSubscriptionDate = null;
+                        return Promise.resolve(finalOrder);
+                    }
+
+                    const subMatchSql = finalOrder.processOrderId
+                        ? `
+                        SELECT
+                            po.id AS subProcessOrderId,
+                            o.id AS subOrderId,
+                            DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') AS sheduleDate
+                        FROM processorders po
+                        INNER JOIN orders o ON o.id = po.orderId
+                        INNER JOIN processorders cur ON cur.id = ?
+                        WHERE o.userId = ?
+                          AND LOWER(TRIM(COALESCE(o.ordType, ''))) IN ('subcription', 'subscribtion', 'subscription')
+                          AND LOWER(TRIM(COALESCE(po.status, ''))) = 'ordered'
+                          AND COALESCE(po.isConfirmed, 0) = 1
+                          AND DATE(po.sheduleDate) = DATE(cur.sheduleDate)
+                        LIMIT 1
+                    `
+                        : `
+                        SELECT
+                            po.id AS subProcessOrderId,
+                            o.id AS subOrderId,
+                            DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') AS sheduleDate
+                        FROM processorders po
+                        INNER JOIN orders o ON o.id = po.orderId
+                        WHERE o.userId = ?
+                          AND LOWER(TRIM(COALESCE(o.ordType, ''))) IN ('subcription', 'subscribtion', 'subscription')
+                          AND LOWER(TRIM(COALESCE(po.status, ''))) = 'ordered'
+                          AND COALESCE(po.isConfirmed, 0) = 1
+                          AND DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') = DATE_FORMAT(?, '%Y-%m-%d')
+                        LIMIT 1
+                    `;
+                    const subMatchParams = finalOrder.processOrderId
+                        ? [finalOrder.processOrderId, userId]
+                        : [userId, schedRaw];
+
+                    return new Promise((res) => {
+                        db.collectionofficer.query(
+                            subMatchSql,
+                            subMatchParams,
+                            (subErr, subRows) => {
+                                if (!subErr && subRows && subRows.length > 0) {
+                                    finalOrder.hasSameDaySubscriptionFreeDelivery = true;
+                                    finalOrder.matchedSubscriptionDate =
+                                        subRows[0].sheduleDate || null;
+                                } else {
+                                    finalOrder.hasSameDaySubscriptionFreeDelivery = false;
+                                    finalOrder.matchedSubscriptionDate = null;
+                                }
+                                res(finalOrder);
+                            },
+                        );
+                    });
+                };
+
                 const resolveWithHolds = (finalOrder) => {
-                    fetchHoldHistory(finalOrder.driverOrderId).then((holdHistory) => {
+                    Promise.all([
+                        fetchHoldHistory(finalOrder.driverOrderId),
+                        checkSameDaySubscription(finalOrder),
+                    ]).then(([holdHistory]) => {
                         finalOrder.holdHistory = holdHistory;
                         resolve(finalOrder);
                     });
@@ -2219,6 +2457,7 @@ exports.getOrderPackageDetailsDao = async (orderId) => {
                 op.qty AS packageQty,
                 op.packingStatus,
                 mp.displayName,
+                mp.useOfPack AS useOfPack,
                 mp.image AS packageImage,
                 mp.packageFee AS packageFee,
                 mp.quarterlyPrice AS quarterlyPrice,
@@ -2232,7 +2471,7 @@ exports.getOrderPackageDetailsDao = async (orderId) => {
               FROM orderpackage op
               JOIN marketplacepackages mp ON op.packageId = mp.id
               WHERE op.orderId = ?
-              ORDER BY op.id
+              ORDER BY CASE WHEN mp.useOfPack = 'Add-on' THEN 1 ELSE 0 END, op.id ASC
             `;
 
                 db.collectionofficer.query(
@@ -2386,11 +2625,15 @@ function buildPackageList(packRows, itemsByPackId) {
     packRows.forEach((pack) => {
         const qty = parseInt(pack.packageQty || 1);
         const priceVal = parseFloat(pack.productPrice || 0);
+        const isAddon =
+            String(pack.useOfPack || "").trim().toLowerCase() === "add-on";
         for (let i = 0; i < qty; i++) {
             packages.push({
                 orderPackageId: pack.orderPackageId,
                 packageId: pack.packageId,
                 displayName: pack.displayName,
+                useOfPack: isAddon ? "Add-on" : "Main",
+                isAddon,
                 packageImage: pack.packageImage,
                 productPrice: `Rs. ${priceVal.toFixed(2)}`,
                 priceNum: priceVal,
@@ -2733,10 +2976,11 @@ exports.incrementCouponUsedCountWithTransactionDao = (connection, couponId) => {
 };
 
 /**
- * Fetch available giveaway vouchers (category = 'Giveaway', unused and unsent)
+ * Fetch available giveaway vouchers (category = 'Giveaway', enabled/active, not expired, unused and unsent)
  */
 exports.getAvailableGiveawayVouchersDao = () => {
     return new Promise((resolve, reject) => {
+        const todayColombo = toColomboDateStr(new Date());
         const sql = `
             SELECT
                 id, category, applicatedTo, code, type, percentage, status,
@@ -2744,10 +2988,13 @@ exports.getAvailableGiveawayVouchersDao = () => {
                 allowCount, usedCount, isSended
             FROM coupon
             WHERE LOWER(category) IN ('giveaway', 'giveaway voucher')
+              AND LOWER(TRIM(COALESCE(status, ''))) IN ('enabled', 'active')
+              AND (endDate IS NULL OR DATE(endDate) >= ?)
+              AND (startDate IS NULL OR DATE(startDate) <= ?)
               AND COALESCE(usedCount, 0) = 0
               AND COALESCE(isSended, 0) = 0
         `;
-        db.collectionofficer.query(sql, [], (err, results) => {
+        db.collectionofficer.query(sql, [todayColombo, todayColombo], (err, results) => {
             if (err) return reject(err);
             resolve(results || []);
         });
@@ -2908,13 +3155,19 @@ const getDeliveryChargeDao = (
     hasDeliveryItems,
     city,
     isFreeDelivery = false,
-    fallbackCharge = 0,
+    fallbackCharge = null,
 ) => {
     return new Promise((resolve) => {
         if (isFreeDelivery || isPickup || !hasDeliveryItems) {
             return resolve("0.00");
         }
-        if (fallbackCharge && parseFloat(fallbackCharge) > 0) {
+        if (
+            fallbackCharge !== null &&
+            fallbackCharge !== undefined &&
+            fallbackCharge !== "" &&
+            !isNaN(parseFloat(fallbackCharge)) &&
+            parseFloat(fallbackCharge) >= 0
+        ) {
             return resolve(parseFloat(fallbackCharge).toFixed(2));
         }
         if (!city || city === "N/A") {
@@ -3047,6 +3300,7 @@ exports.getInvoiceByOrderIdDao = (
                 po.couponValue AS couponValue,
                 po.couponType AS couponType,
                 po.deliveryCharge AS deliveryCharge,
+                po.curDlvrCharge AS curDlvrCharge,
                 po.id AS processOrderId,
                 po.invNo AS invoiceNumber,
                 po.paymentMethod AS paymentMethod,
@@ -3109,6 +3363,7 @@ exports.getInvoiceByOrderIdDao = (
                     op.id,
                     mp.id AS packageId,
                     mp.displayName AS name,
+                    mp.useOfPack AS useOfPack,
                     mp.productPrice,
                     mp.packingFee,
                     mp.serviceFee,
@@ -3204,14 +3459,48 @@ exports.getInvoiceByOrderIdDao = (
                             (Array.isArray(familyPackItems) && familyPackItems.length > 0) ||
                             (Array.isArray(additionalItems) && additionalItems.length > 0);
 
+                        let hasSameDaySubscriptionFreeDelivery = false;
+                        if (!isSubscription && !isPickup && processOrderId) {
+                            try {
+                                const [subMatchRows] = await db.collectionofficer.promise().query(
+                                    `SELECT po.id
+                                     FROM processorders po
+                                     INNER JOIN orders o ON o.id = po.orderId
+                                     INNER JOIN processorders cur ON cur.id = ?
+                                     WHERE o.userId = ?
+                                       AND LOWER(TRIM(COALESCE(o.ordType, ''))) IN ('subcription', 'subscription')
+                                       AND LOWER(TRIM(COALESCE(po.status, ''))) = 'ordered'
+                                       AND COALESCE(po.isConfirmed, 0) = 1
+                                       AND DATE(po.sheduleDate) = DATE(cur.sheduleDate)
+                                     LIMIT 1`,
+                                    [processOrderId, userId],
+                                );
+                                hasSameDaySubscriptionFreeDelivery =
+                                    Array.isArray(subMatchRows) && subMatchRows.length > 0;
+                            } catch (subErr) {
+                                console.warn(
+                                    "⚠️ [getInvoiceByOrderIdDao] same-day subscription check error:",
+                                    subErr.message,
+                                );
+                            }
+                        }
+
+                        const storedDeliveryCharge =
+                            invoice.curDlvrCharge != null && invoice.curDlvrCharge !== ""
+                                ? invoice.curDlvrCharge
+                                : invoice.deliveryCharge;
+                        const isFreeDelivery =
+                            Boolean(isFreeDeliveryCoupon) ||
+                            hasSameDaySubscriptionFreeDelivery;
+
                         const deliveryFee = isSubscription
                             ? "0.00"
                             : await getDeliveryChargeDao(
                                 isPickup,
                                 hasDeliveryItems,
                                 billingInfo.city,
-                                isFreeDeliveryCoupon,
-                                invoice.deliveryCharge,
+                                isFreeDelivery,
+                                storedDeliveryCharge,
                             );
 
                         const pickupInfo = await getPickupInfoDao(
@@ -3268,16 +3557,21 @@ exports.getInvoiceByOrderIdDao = (
                                 ? parseFloat(invoice.couponValue || 0).toFixed(2)
                                 : "0.00";
 
-                        const calculatedGrandTotal = (
+                        const calculatedGrandTotal = Math.max(
+                            0,
                             parseFloat(additionalItemsTotal) +
-                            parseFloat(familyPackTotal) +
-                            parseFloat(deliveryFee || 0) -
-                            parseFloat(orderDiscount) -
-                            parseFloat(couponDiscount)
+                                parseFloat(familyPackTotal) +
+                                parseFloat(deliveryFee || 0) -
+                                parseFloat(orderDiscount) -
+                                parseFloat(couponDiscount),
                         ).toFixed(2);
 
-                        // Use fullTotal directly from orders table if available, fallback to calculatedGrandTotal
+                        // Use fullTotal directly from processorders if available (unless same-day subscription waived a stored deliveryCharge)
+                        const hasWaivedStoredDelivery =
+                            hasSameDaySubscriptionFreeDelivery &&
+                            parseFloat(storedDeliveryCharge || 0) > 0;
                         const orderFullTotal =
+                            !hasWaivedStoredDelivery &&
                             invoice.fullTotal !== null &&
                                 invoice.fullTotal !== undefined &&
                                 !isNaN(parseFloat(invoice.fullTotal))
@@ -3305,8 +3599,9 @@ exports.getInvoiceByOrderIdDao = (
                             creditPaid: invoice.creditPaid,
                             moneyPaid: invoice.moneyPaid,
                             qrCode: invoice.qrCode || null,
-                            amountDue: `Rs. ${parseFloat(invoice.fullTotal || 0).toFixed(2)}`,
+                            amountDue: `Rs. ${orderFullTotal}`,
                             isFreeDeliveryCoupon: !!isFreeDeliveryCoupon,
+                            hasSameDaySubscriptionFreeDelivery,
                             isSubscription: isSubscription,
                             ordType: invoice.ordType || "Regular",
                             familyPackItems: processedFamilyPackItems.map((item) => ({
@@ -3592,6 +3887,7 @@ exports.markOrderPaidDao = async (identifier, arg1 = null, arg2 = null) => {
                     po.paymentMethod,
                     COALESCE(o.isPackage, 0) AS isPackage,
                     COALESCE(o.isFinalizeImdt, 0) AS isFinalizeImdt,
+                    o.orderApp,
                     o.ordType,
                     o.delivaryMethod,
                     o.userId
@@ -3610,14 +3906,12 @@ exports.markOrderPaidDao = async (identifier, arg1 = null, arg2 = null) => {
             let updatedAny = false;
             for (const row of lockedRows) {
                 const wasConfirmed = Number(row.isConfirmed) === 1;
+                const isDashOrder =
+                    String(row.orderApp || "").trim().toLowerCase() === "dash";
                 const pkgFlag = Number(row.isPackage || 0);
                 const imdtFlag = Number(row.isFinalizeImdt || 0);
                 const nextIsConfirmed =
-                    pkgFlag === 0
-                        ? 1
-                        : imdtFlag === 0
-                          ? 0
-                          : 1;
+                    isDashOrder || pkgFlag === 0 || imdtFlag !== 0 ? 1 : 0;
 
                 const resolvedMoneyPaid =
                     Number(row.moneyPaid) > 0
@@ -3643,7 +3937,10 @@ exports.markOrderPaidDao = async (identifier, arg1 = null, arg2 = null) => {
                     updatedAny = true;
                 }
 
-                if (!wasConfirmed && nextIsConfirmed === 1) {
+                if (
+                    (!wasConfirmed && nextIsConfirmed === 1) ||
+                    (isDashOrder && nextIsConfirmed === 1)
+                ) {
                     await exports.ensureProcessOrderQrCodeWithTransaction(connection, row);
                 }
             }
@@ -3917,8 +4214,60 @@ async function getLatestScheduleDateForUser(userId) {
     return null;
 }
 
+async function checkConfirmedSubscriptionOnDateDao(userId, scheduleDate, connection = null) {
+    const dateStr = formatDateYmd(scheduleDate);
+    if (!userId || !dateStr) {
+        return {
+            hasConfirmedSubscription: false,
+            orderId: null,
+            processOrderId: null,
+            sheduleDate: dateStr || null,
+        };
+    }
+
+    const sql = `
+        SELECT
+            o.id AS orderId,
+            po.id AS processOrderId,
+            DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') AS sheduleDate,
+            o.ordType,
+            po.status,
+            po.isConfirmed
+        FROM collection_officer.processorders po
+        INNER JOIN collection_officer.orders o ON o.id = po.orderId
+        WHERE o.userId = ?
+          AND LOWER(TRIM(COALESCE(o.ordType, ''))) IN ('subscription', 'subscribtion', 'subcription')
+          AND LOWER(TRIM(COALESCE(po.status, ''))) = 'ordered'
+          AND COALESCE(po.isConfirmed, 0) = 1
+          AND DATE(po.sheduleDate) = DATE(?)
+        ORDER BY po.id DESC
+        LIMIT 1
+    `;
+
+    const rows = connection
+        ? await queryWithTx(connection, sql, [userId, dateStr])
+        : (await db.collectionofficer.promise().query(sql, [userId, dateStr]))[0];
+
+    if (!rows || rows.length === 0) {
+        return {
+            hasConfirmedSubscription: false,
+            orderId: null,
+            processOrderId: null,
+            sheduleDate: dateStr,
+        };
+    }
+
+    return {
+        hasConfirmedSubscription: true,
+        orderId: rows[0].orderId,
+        processOrderId: rows[0].processOrderId,
+        sheduleDate: rows[0].sheduleDate || dateStr,
+    };
+}
+
 exports.getOrdersForSheduleDate = getOrdersForSheduleDate;
 exports.getLatestScheduleDateForUser = getLatestScheduleDateForUser;
+exports.checkConfirmedSubscriptionOnDateDao = checkConfirmedSubscriptionOnDateDao;
 
 const POPUP_ORDER_STATUS = "Ready to Confirm";
 
@@ -3939,7 +4288,7 @@ const loadSubscriptionDelivery = async (promiseDb, { orderId, sheduleDate, userI
 
     const [orderRows] = await promiseDb.query(
         `SELECT o.id, o.userId, o.ordType, o.isPackage, o.delivaryMethod, o.sheduleTime, o.sheduleType,
-                os.id AS subscriptionId, os.packPrice, os.allocatedAmount, os.usedallocated,
+                os.id AS subscriptionId, os.packPrice, os.allPackPrice, os.allocatedAmount, os.usedallocated,
                 os.remainOrdCount, os.grpStatus, os.allSheduleDates
          FROM collection_officer.orders o
          LEFT JOIN collection_officer.ordersubcriptions os ON os.orderId = o.id
@@ -4078,6 +4427,11 @@ exports.getSubscriptionDeliveryConfirmationDao = async ({
               ) || 0,
           );
 
+    const sameDaySubMatch =
+        !isSub && !isPickup
+            ? await checkConfirmedSubscriptionOnDateDao(userId, sheduleDate)
+            : null;
+
     const previewOrder = {
         ...orderDetails,
         id: Number(orderId),
@@ -4095,14 +4449,18 @@ exports.getSubscriptionDeliveryConfirmationDao = async ({
         couponValue: 0,
         curDlvrCharge: null,
         deliveryCharge: resolvedDeliveryCharge,
+        hasSameDaySubscriptionFreeDelivery: Boolean(
+            sameDaySubMatch?.hasConfirmedSubscription,
+        ),
+        matchedSubscriptionDate: sameDaySubMatch?.sheduleDate || null,
         buyerType: buyerType || "Retail",
         ...(isSub
             ? {
                   paymentMethod: "Card",
                   isPaid: 1,
                   creditPaid: 0,
-                  moneyPaid: parseFloat(orderMeta.packPrice ?? orderDetails?.fullTotal ?? 0) || 0,
-                  amount: parseFloat(orderMeta.packPrice ?? orderDetails?.fullTotal ?? 0) || 0,
+                  moneyPaid: parseFloat(orderMeta.allPackPrice ?? orderMeta.packPrice ?? orderDetails?.fullTotal ?? 0) || 0,
+                  amount: parseFloat(orderMeta.allPackPrice ?? orderMeta.packPrice ?? orderDetails?.fullTotal ?? 0) || 0,
               }
             : {
                   isPaid: 0,
@@ -4171,7 +4529,7 @@ exports.payReminderOrderDao = async ({
                     po.fullTotal, po.amount, po.moneyPaid, po.creditPaid,
                     po.isPaid, po.isConfirmed, po.sheduleDate,
                     po.deliveryCharge, po.curDlvrCharge, po.paymentMethod,
-                    o.isPackage, o.isFinalizeImdt, o.ordType, o.delivaryMethod, o.userId
+                    o.isPackage, o.isFinalizeImdt, o.orderApp, o.ordType, o.delivaryMethod, o.userId
              FROM collection_officer.processorders po
              INNER JOIN collection_officer.orders o ON po.orderId = o.id
              WHERE (po.id = ? OR po.orderId = ? OR o.id = ?)
@@ -4209,14 +4567,12 @@ exports.payReminderOrderDao = async ({
                   ? orderFullTotal
                   : cardPaidAmount + existingCreditPaid;
 
+        const isDashOrder =
+            String(order.orderApp || "").trim().toLowerCase() === "dash";
         const pkgFlag = Number(order.isPackage || 0);
         const imdtFlag = Number(order.isFinalizeImdt || 0);
         const nextIsConfirmed =
-            pkgFlag === 0
-                ? 1
-                : imdtFlag === 0
-                  ? 0
-                  : 1;
+            isDashOrder || pkgFlag === 0 || imdtFlag !== 0 ? 1 : 0;
 
         await queryWithTx(
             connection,
@@ -4230,7 +4586,10 @@ exports.payReminderOrderDao = async ({
             [totalAmount, cardPaidAmount, nextIsConfirmed, realProcessOrderId],
         );
 
-        if (!wasConfirmed && nextIsConfirmed === 1) {
+        if (
+            (!wasConfirmed && nextIsConfirmed === 1) ||
+            (isDashOrder && nextIsConfirmed === 1)
+        ) {
             await exports.ensureProcessOrderQrCodeWithTransaction(connection, order);
         }
 
@@ -4298,6 +4657,9 @@ exports.getRecurringOrderDetailsDao = async (parentOrderId, userId) => {
                 po.status AS processStatus,
                 po.sheduleDate AS scheduleDate,
                 COALESCE(po.fullTotal, po.total, 0) AS fullTotal,
+                po.amount AS processOrderAmount,
+                po.deliveryCharge AS deliveryCharge,
+                po.curDlvrCharge AS curDlvrCharge,
                 o.createdAt AS createdAt
              FROM processorders po
              JOIN orders o ON o.id = po.orderId
@@ -4310,29 +4672,63 @@ exports.getRecurringOrderDetailsDao = async (parentOrderId, userId) => {
                 `SELECT
                     mp.id AS packageId,
                     mp.displayName AS packageName,
+                    mp.useOfPack AS useOfPack,
+                    COALESCE(op.qty, 1) AS qty,
                     mp.packageFee AS packageFee,
                     mp.quarterlyPrice AS quarterlyPrice,
                     mp.halfYearPrice AS halfYearPrice,
                     mp.annualPrice AS annualPrice
-                 FROM processorders po
-                 JOIN orderpackage op ON op.orderId = po.id
+                 FROM orderpackage op
                  JOIN marketplacepackages mp ON mp.id = op.packageId
-                 WHERE po.orderId = ?
-                 ORDER BY po.id ASC, op.id ASC
-                 LIMIT 1`,
+                 WHERE op.orderId = (
+                     SELECT p2.id
+                     FROM processorders p2
+                     JOIN orderpackage op2 ON op2.orderId = p2.id
+                     WHERE p2.orderId = ?
+                     ORDER BY p2.id ASC
+                     LIMIT 1
+                 )
+                 ORDER BY CASE WHEN mp.useOfPack = 'Add-on' THEN 1 ELSE 0 END, op.id ASC`,
                 [parentOrderId],
             )
             : Promise.resolve([[]]),
     ]);
 
-    const pkg = packageRows && packageRows[0] ? packageRows[0] : null;
-    const resolvedPackagePrice = pkg
-        ? resolveSubscriptionPackagePrice(pkg, {
+    const subscribedPackages = (packageRows || []).map((p) => {
+        const qty = parseInt(p.qty, 10) || 1;
+        const unitPrice = resolveSubscriptionPackagePrice(p, {
             validityPeriod: head.validityPeriod,
             ordType: head.ordType,
             scheduleType: head.scheduleType,
-        })
-        : null;
+        });
+        const safeUnitPrice = unitPrice != null ? unitPrice : 0;
+        const isAddon =
+            String(p.useOfPack || "").trim().toLowerCase() === "add-on";
+
+        return {
+            packageId: p.packageId != null ? Number(p.packageId) : null,
+            packageName: p.packageName || null,
+            useOfPack: isAddon ? "Add-on" : "Main",
+            isAddon,
+            qty,
+            price: safeUnitPrice,
+            totalPrice: round2(safeUnitPrice * qty),
+        };
+    });
+
+    const mainPkg =
+        subscribedPackages.find((p) => !p.isAddon) ||
+        subscribedPackages[0] ||
+        null;
+    const perOrderTotal =
+        subscribedPackages.length > 0
+            ? round2(
+                  subscribedPackages.reduce(
+                      (sum, p) => sum + (Number(p.totalPrice) || 0),
+                      0,
+                  ),
+              )
+            : null;
 
     return {
         parentOrderId: String(head.parentOrderId),
@@ -4352,15 +4748,20 @@ exports.getRecurringOrderDetailsDao = async (parentOrderId, userId) => {
             head.allocatedAmount != null ? parseFloat(head.allocatedAmount) : null,
         usedAllocated:
             head.usedallocated != null ? parseFloat(head.usedallocated) : null,
-        packageId: pkg && pkg.packageId != null ? Number(pkg.packageId) : null,
-        packageName: pkg ? pkg.packageName : null,
-        packagePrice: resolvedPackagePrice,
+        packageId: mainPkg ? mainPkg.packageId : null,
+        packageName: mainPkg ? mainPkg.packageName : null,
+        packagePrice: mainPkg ? mainPkg.price : null,
+        perOrderTotal,
+        subscribedPackages,
         orders: (invoiceRows || []).map((r) => ({
             orderId: String(r.orderId),
             invoiceNo: r.invoiceNo ? String(r.invoiceNo) : "N/A",
             processStatus: r.processStatus || "Pending",
             scheduleDate: r.scheduleDate || "N/A",
-            fullTotal: `Rs. ${parseFloat(r.fullTotal || 0).toFixed(2)}`,
+            fullTotal: `Rs. ${resolveOrderHistoryDisplayTotal({
+                ...r,
+                ordType: head.ordType,
+            }).toFixed(2)}`,
             createdAt: r.createdAt || "N/A",
         })),
     };

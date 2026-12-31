@@ -990,7 +990,7 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
     expect(subUpd.sql).toContain("remainOrdCount");
   });
 
-  test("confirmOrderWithLivePricesDao creates & confirms missing Regular (isPackage=1) recurring delivery via shared flow, deducting packPrice from usedallocated without decrementing remainOrdCount", async () => {
+  test("confirmOrderWithLivePricesDao creates & confirms missing Regular (isPackage=1) recurring delivery via shared flow, deducting packPrice from usedallocated and decrementing remainOrdCount", async () => {
     const { executed, state } = createFakeTxEnv((sql, _params, cb) => {
       const clean = sql.replace(/\s+/g, " ").trim();
       if (clean.includes("SELECT @new_inv_no")) return cb(null, [{ inv_no: "INV-1501" }]);
@@ -1035,7 +1035,7 @@ describe("Process Order Creation, Confirmation QR, Recurring Progression & Cance
     const subUpd = executed.find((e) => e.sql.startsWith("UPDATE ordersubcriptions"));
     expect(subUpd).toBeTruthy();
     expect(subUpd.sql).toContain("usedallocated");
-    expect(subUpd.sql).not.toContain("remainOrdCount");
+    expect(subUpd.sql).toContain("remainOrdCount");
   });
 
   test("getPausedDatesDao retrieves orderpauseddates records and computes nextOrderDate + confirmDate (nextOrderDate - 3 days)", async () => {

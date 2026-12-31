@@ -16,6 +16,7 @@ exports.createOrderSchema = Joi.object({
     cartId: Joi.number().integer().allow(0, null).optional(),
     isSubscription: Joi.boolean().optional(),
     subscriptionPackageId: Joi.number().integer().positive().optional(),
+    addOnPackageIds: Joi.array().items(Joi.number().integer().positive()).optional(),
     subscriptionPlan: Joi.object({
         id: Joi.string().valid('12m', '6m', '3m').required(),
         title: Joi.string().optional(),

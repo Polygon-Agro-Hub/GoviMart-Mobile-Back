@@ -12,8 +12,9 @@ const {
 } = require("./src/startup/database");
 
 const app = express();
-app.use(compression());
-
+if (!process.env.VERCEL) {
+  app.use(compression());
+}
 const BASE_PATH = "/polygon";
 const corsOptions = {
   origin: process.env.CLIENT_ORIGIN || "*",
