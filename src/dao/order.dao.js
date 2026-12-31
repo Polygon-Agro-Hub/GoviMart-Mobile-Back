@@ -1890,6 +1890,9 @@ exports.getRetailOrderHistoryDao = async (userId) => {
                 o.selectedDays AS selectedDays,
                 COALESCE(po.discount, 0) AS orderDiscount,
                 COALESCE(po.fullTotal, po.total, 0) AS fullTotal,
+                po.amount AS processOrderAmount,
+                po.deliveryCharge AS deliveryCharge,
+                po.curDlvrCharge AS curDlvrCharge,
                 po.invNo AS invoiceNo,
                 po.status AS processStatus,
                 po.isFinalized,
@@ -1947,13 +1950,34 @@ exports.getRetailOrderHistoryDao = async (userId) => {
 
                 const buildNormalizedOrders = (pkgRowsByParentId) => {
                     const normalizedOrders = (orders || []).map((order) => {
-                        const fullTotal = parseFloat(order.fullTotal || 0).toFixed(2);
                         const subscriptionType = resolveSubscriptionType(
                             order.scheduleType,
                             order.validityPeriod,
                             order.ordType,
                         );
                         const isSubscription = subscriptionType !== "One Time";
+                        const rawFullTotal = parseFloat(order.fullTotal || 0) || 0;
+                        let resolvedDisplayTotal = rawFullTotal;
+
+                        if (subscriptionType === "One Time") {
+                            const hasCurDlvr =
+                                order.curDlvrCharge != null &&
+                                String(order.curDlvrCharge).trim() !== "";
+                            const rawCurDlvr = parseFloat(order.curDlvrCharge || 0);
+                            const rawDelivery = parseFloat(order.deliveryCharge || 0) || 0;
+                            const rawAmount = parseFloat(order.processOrderAmount || 0);
+
+                            if (hasCurDlvr && Number.isFinite(rawCurDlvr)) {
+                                resolvedDisplayTotal = Math.max(
+                                    0,
+                                    rawFullTotal - rawDelivery + rawCurDlvr,
+                                );
+                            } else if (Number.isFinite(rawAmount) && rawAmount > 0) {
+                                resolvedDisplayTotal = rawAmount;
+                            }
+                        }
+
+                        const fullTotal = resolvedDisplayTotal.toFixed(2);
                         const resolvedPkgPrice = isSubscription && order.packageId
                             ? resolveSubscriptionPackagePrice(order, {
                                 validityPeriod: order.validityPeriod,
