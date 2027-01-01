@@ -16,6 +16,7 @@ exports.createOrderSchema = Joi.object({
     cartId: Joi.number().integer().allow(0, null).optional(),
     isSubscription: Joi.boolean().optional(),
     subscriptionPackageId: Joi.number().integer().positive().optional(),
+    addOnPackageIds: Joi.array().items(Joi.number().integer().positive()).optional(),
     subscriptionPlan: Joi.object({
         id: Joi.string().valid('12m', '6m', '3m').required(),
         title: Joi.string().optional(),
@@ -69,12 +70,23 @@ exports.createOrderSchema = Joi.object({
         // Geo
         geoLatitude: Joi.number().allow(null).optional(),
         geoLongitude: Joi.number().allow(null).optional(),
-        // Coupon
+        // Coupon (supports legacy single coupon and stacked Selling voucher + free vouchers/promos)
         isCoupon: Joi.boolean().default(false),
         couponId: Joi.number().integer().positive().allow(null).optional(),
         couponValue: Joi.number().min(0).default(0),
         couponType: Joi.string().allow('', null).optional(),
         couponCode: Joi.string().allow('', null).optional(),
+        coupons: Joi.array().items(
+            Joi.object({
+                couponId: Joi.number().integer().positive().allow(null).optional(),
+                code: Joi.string().allow('', null).optional(),
+                couponValue: Joi.number().min(0).default(0),
+                discount: Joi.number().min(0).optional(),
+                type: Joi.string().allow('', null).optional(),
+                category: Joi.string().allow('', null).optional(),
+                isFreeDelivery: Joi.boolean().optional(),
+            }).unknown(true)
+        ).optional(),
     }).unknown(true).required(),
 }).unknown(true);
 

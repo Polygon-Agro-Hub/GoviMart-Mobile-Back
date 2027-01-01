@@ -1,4 +1,5 @@
 const fetch = globalThis.fetch || require("node-fetch");
+const { isTestPhone } = require("../test-account.service.js");
 
 /**
  * Normalizes phone number into international format without '+' for ShoutOUT (e.g., 94771234567).
@@ -45,6 +46,11 @@ const sendSms = async (destinationPhone, message) => {
     if (!formattedPhone) {
       console.warn("⚠️ [SMS Service] Cannot send SMS: destination phone is invalid or empty.", destinationPhone);
       return { success: false, error: "Invalid phone number" };
+    }
+
+    if (await isTestPhone(formattedPhone)) {
+      console.log(`[SMS Service] Test phone detected: ${formattedPhone}. Suppressing SMS.`);
+      return { success: true, suppressed: true };
     }
 
     const apiKey = process.env.SHOUTOUT_API_KEY;

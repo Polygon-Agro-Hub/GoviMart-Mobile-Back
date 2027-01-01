@@ -314,6 +314,7 @@ const validateCouponEligibility = (
     const categoryLower = String(couponData.category || "").toLowerCase();
     const isVoucher = categoryLower === "vouchers";
     const isGiveaway = categoryLower === "giveaway";
+    const isSelling = categoryLower === "selling";
     const rawAllowCount = Number(couponData.allowCount) || 0;
     const effectiveAllowCount = isGiveaway && rawAllowCount <= 0 ? 1 : rawAllowCount;
     const usedCount = Number(couponData.usedCount) || 0;
@@ -326,19 +327,30 @@ const validateCouponEligibility = (
                 message: "The coupon has already reached its maximum number of uses.",
             };
         }
+    } else if (isSelling && rawAllowCount > 0 && usedCount >= rawAllowCount) {
+        return {
+            ok: false,
+            statusCode: 400,
+            message: "The voucher has already reached its maximum number of uses.",
+        };
     }
 
     if (alreadyUsed) {
         return {
             ok: false,
             statusCode: 400,
-            message: isVoucher || isGiveaway
+            message: isVoucher || isGiveaway || isSelling
                 ? "You have already used this voucher."
                 : "You have already used this coupon.",
         };
     }
 
-    return { ok: true, isFreeDeliveryCoupon, isVoucher: isVoucher || isGiveaway };
+    return {
+        ok: true,
+        isFreeDeliveryCoupon,
+        isVoucher: isVoucher || isGiveaway || isSelling,
+        isSelling,
+    };
 };
 
 exports.checkCouponAvalability = async (req, res) => {
@@ -432,13 +444,20 @@ exports.checkCouponAvalability = async (req, res) => {
             discount = (applicableTotal * couponData.percentage) / 100;
         } else if (couponData.type === "Fixed Amount") {
             const rawFixDiscount = parseFloat(couponData.fixDiscount) || 0;
-            const effectiveFixDiscount = packageOnly
-                ? Math.min(rawFixDiscount, applicableTotal)
-                : rawFixDiscount;
             if (couponData.checkLimit === 1 && applicableTotal < couponData.priceLimit) {
                 return minPurchaseError();
             }
-            discount = effectiveFixDiscount;
+            const label = eligibility.isVoucher ? "voucher" : "coupon";
+            if (rawFixDiscount >= applicableTotal) {
+                return res.status(400).json({
+                    status: false,
+                    message: packageOnly
+                        ? `Package total must be greater than the ${label} value.`
+                        : `Order total must be greater than the ${label} value.`,
+                    discount: 0,
+                });
+            }
+            discount = rawFixDiscount;
         } else if (isFreeDeliveryCoupon) {
             if (couponData.checkLimit === 1 && applicableTotal < couponData.priceLimit) {
                 return minPurchaseError();
@@ -463,6 +482,10 @@ exports.checkCouponAvalability = async (req, res) => {
             discountFormatted: formatPrice(discount),
             type: couponData.type,
             code: couponData.code,
+            fixDiscount: parseFloat(couponData.fixDiscount) || 0,
+            checkLimit: couponData.checkLimit,
+            priceLimit: couponData.priceLimit,
+            isStackable: Boolean(eligibility.isSelling),
         });
     } catch (err) {
         console.error("❌ Error validating coupon:", err);
@@ -512,7 +535,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
     }
 
     const {
-        cartId, isSubscription, subscriptionPackageId, subscriptionPlan,
+        cartId, isSubscription, subscriptionPackageId, addOnPackageIds, subscriptionPlan,
         paymentMethod, grandTotal, discountAmount, deliveryCharge,
         creditPaid, moneyPaid, isFinalizeImdt, checkoutDetails,
         checkoutSessionId, paymentId,
@@ -524,8 +547,31 @@ exports.createOrder = asyncHandler(async (req, res) => {
         buildingNo, buildingName, flatNumber, floorNumber, saveAs,
         centerId, scheduleType, deliveryDate, timeSlot,
         recurringDays, selectedDays, validityWeeks, validityPeriod, calculatedOrders,
-        geoLatitude, geoLongitude, isCoupon, couponId, couponValue, couponType, couponCode,
+        geoLatitude, geoLongitude, isCoupon, couponId, couponValue, couponType, couponCode, coupons,
     } = checkoutDetails;
+
+    // Normalize coupon list (supports both legacy single coupon and stacked Selling voucher + free vouchers/promos)
+    const rawCouponsArray = Array.isArray(coupons) ? coupons : [];
+    const requestedCoupons = rawCouponsArray.length > 0
+        ? rawCouponsArray.map((c) => ({
+            couponId: c?.couponId ?? null,
+            couponCode: c?.code ?? null,
+            couponValue: parseFloat(c?.couponValue ?? c?.discount) || 0,
+            couponType: c?.type || null,
+            category: c?.category || null,
+            isFreeDelivery: Boolean(c?.isFreeDelivery) || isFreeDeliveryCouponType(c?.type),
+        }))
+        : (isCoupon && (couponId || couponCode)
+            ? [{
+                couponId: couponId ?? null,
+                couponCode: couponCode ?? null,
+                couponValue: parseFloat(couponValue) || 0,
+                couponType: couponType || null,
+                category: null,
+                isFreeDelivery: isFreeDeliveryCouponType(couponType),
+            }]
+            : []);
+    const hasAppliedCoupons = Boolean(isCoupon || requestedCoupons.length > 0);
 
     const isSubscriptionOrder = Boolean(isSubscription && subscriptionPlan);
     const resolvedIsFinalizeImdt = isSubscriptionOrder
@@ -611,6 +657,7 @@ exports.createOrder = asyncHandler(async (req, res) => {
     let calculatedDiscountedItemsTotal = 0;
     let calculatedPackagesTotal = 0;
     let subscriptionWeeks = null;
+    let subscriptionMainPackagePrice = null;
     let subscriptionSinglePackagePrice = null;
 
     if (isSubscriptionOrder) {
@@ -648,11 +695,48 @@ exports.createOrder = asyncHandler(async (req, res) => {
             weeks = 12;
         }
         subscriptionWeeks = weeks;
-        subscriptionSinglePackagePrice = Math.round(weeklyPrice * 100) / 100;
 
-        cartItems = [{ packageId: subPackageId, qty: 1, itemType: "package" }];
+        // Validate optional add-on packages linked to this main subscription package
+        const requestedAddOnIds = [
+            ...new Set(
+                (Array.isArray(addOnPackageIds) ? addOnPackageIds : [])
+                    .map((id) => Number(id))
+                    .filter((id) => Number.isInteger(id) && id > 0),
+            ),
+        ];
+        let addOnsWeeklyTotal = 0;
+        const validatedAddOnItems = [];
+        if (requestedAddOnIds.length > 0) {
+            const addOnsMap = await ProductDao.getAddOnsForPackagesDao([subPackageId]);
+            const allowedAddOns = new Map(
+                (addOnsMap[subPackageId] || []).map((ao) => [Number(ao.id), ao]),
+            );
+            for (const addOnId of requestedAddOnIds) {
+                const addOn = allowedAddOns.get(addOnId);
+                if (!addOn) {
+                    return safeRespond(409, {
+                        status: false,
+                        code: "ITEMS_UNAVAILABLE",
+                        message: "One or more selected add-on packages are no longer available.",
+                        disabledCount: 0,
+                        invalidCount: 1,
+                    });
+                }
+                addOnsWeeklyTotal += Math.round((Number(addOn.price) || 0) * 100) / 100;
+                validatedAddOnItems.push({ packageId: addOnId, qty: 1, itemType: "package" });
+            }
+        }
+
+        const combinedWeeklyPrice = Math.round((weeklyPrice + addOnsWeeklyTotal) * 100) / 100;
+        subscriptionMainPackagePrice = Math.round(weeklyPrice * 100) / 100;
+        subscriptionSinglePackagePrice = combinedWeeklyPrice;
+
+        cartItems = [
+            { packageId: subPackageId, qty: 1, itemType: "package" },
+            ...validatedAddOnItems,
+        ];
         hasPackages = true;
-        calculatedPackagesTotal = Math.round(weeklyPrice * weeks * 100) / 100;
+        calculatedPackagesTotal = Math.round(combinedWeeklyPrice * weeks * 100) / 100;
         calculatedNormalItemsTotal = calculatedPackagesTotal;
         calculatedDiscountedItemsTotal = calculatedPackagesTotal;
     } else {
@@ -744,12 +828,22 @@ exports.createOrder = asyncHandler(async (req, res) => {
     }
 
     const isFreeDeliveryCoupon = Boolean(
-        isCoupon && couponType && (
-            String(couponType).toLowerCase().includes("free") ||
-            String(couponType).toLowerCase().includes("delivery")
+        hasAppliedCoupons && (
+            requestedCoupons.some((c) => c.isFreeDelivery || isFreeDeliveryCouponType(c.couponType)) ||
+            (requestedCoupons.length === 0 && isFreeDeliveryCouponType(couponType))
         )
     );
-    const finalCouponValue = isFreeDeliveryCoupon ? 0 : (parseFloat(couponValue) || 0);
+    const summedRequestedCouponValue = requestedCoupons.length > 0
+        ? parseFloat(
+            requestedCoupons
+                .reduce((sum, c) => {
+                    const freeDel = c.isFreeDelivery || isFreeDeliveryCouponType(c.couponType);
+                    return sum + (freeDel ? 0 : (parseFloat(c.couponValue) || 0));
+                }, 0)
+                .toFixed(2),
+        )
+        : (isFreeDeliveryCoupon ? 0 : (parseFloat(couponValue) || 0));
+    const finalCouponValue = summedRequestedCouponValue;
     const finalDeliveryCharge = (isSubscriptionOrder || isFreeDeliveryCoupon)
         ? 0
         : (isHomeDelivery ? (parseFloat(deliveryCharge) || 0) : 0);
@@ -943,8 +1037,16 @@ exports.createOrder = asyncHandler(async (req, res) => {
         ? parseScheduleDate(checkoutDetails.earliestDeliveryDate)
         : null;
     if (!earliestDateObj) {
-        earliestDateObj = new Date();
-        earliestDateObj.setDate(earliestDateObj.getDate() + 3);
+        const nowColombo = dayjs().tz(TZ);
+        const isWholesaleBuyer = String(buyerType || "").toLowerCase().includes("wholesale");
+        const isAfterCutoff = nowColombo.hour() >= 18;
+        const baseGapDays = isWholesaleBuyer || !hasPackages ? 2 : 3;
+        const extraGapDays = isAfterCutoff ? baseGapDays + 1 : baseGapDays;
+        earliestDateObj = new Date(
+            nowColombo.year(),
+            nowColombo.month(),
+            nowColombo.date() + extraGapDays,
+        );
     }
     const earliestDateStr = toDateStr(earliestDateObj);
 
@@ -983,82 +1085,169 @@ exports.createOrder = asyncHandler(async (req, res) => {
             }
 
             try {
-                // ── 5.0. Validate and lock coupon if applied ──────────────────
+                // ── 5.0. Validate and lock all applied coupon(s) ───────────────
                 let resolvedCouponId = null;
+                let resolvedCouponIds = [];
                 let resolvedCouponType = couponType || null;
                 let resolvedCouponCategory = null;
-                if (isCoupon) {
-                    const couponRow = await RetailOrderDao.getCouponForUpdateWithTransactionDao(connection, {
-                        couponId,
-                        couponCode,
-                    });
-                    if (!couponRow) {
-                        const couponErr = new Error("Invalid or unavailable coupon.");
-                        couponErr.code = "COUPON_INVALID";
-                        throw couponErr;
-                    }
+                let hasVoucherCategoryCoupon = false;
+                let resolvedCouponValue = finalCouponValue;
+                let resolvedAnyFreeDelivery = isFreeDeliveryCoupon;
+                if (hasAppliedCoupons && requestedCoupons.length > 0) {
+                    const seenCouponIds = new Set();
+                    let resolvedFirstIsSelling = false;
+                    const fmt = (n) =>
+                        Number(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                    let serverCouponValueCents = 0;
+                    let remainingOrderCents = Math.round(calculatedDiscountedItemsTotal * 100);
+                    let remainingPackageCents = Math.round(calculatedPackagesTotal * 100);
 
-                    const alreadyUsed = await RetailOrderDao.hasUserUsedCouponWithTransactionDao(
-                        connection,
-                        userId,
-                        couponRow.id,
-                    );
-                    const couponCheck = validateCouponEligibility(couponRow, {
-                        deliveryMethod,
-                        currentDate: new Date(),
-                        alreadyUsed,
-                    });
-                    if (!couponCheck.ok) {
-                        const couponErr = new Error(couponCheck.message);
-                        couponErr.code = "COUPON_INVALID";
-                        throw couponErr;
-                    }
-
-                    const packageOnlyCoupon = isPackageOnlyCoupon(couponRow.applicatedTo);
-                    if (packageOnlyCoupon && !hasPackages) {
-                        const couponErr = new Error("Valid only for orders containing at least one package.");
-                        couponErr.code = "COUPON_INVALID";
-                        throw couponErr;
-                    }
-
-                    const applicableLimitBase = packageOnlyCoupon
-                        ? calculatedPackagesTotal
-                        : calculatedDiscountedItemsTotal;
-
-                    if (
-                        couponRow.checkLimit === 1 &&
-                        couponRow.priceLimit != null &&
-                        applicableLimitBase + 0.01 < Number(couponRow.priceLimit)
-                    ) {
-                        const fmt = (n) =>
-                            Number(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-                        const couponErr = new Error(
-                            packageOnlyCoupon
-                                ? `This coupon is valid only for packages in your order. A minimum package total of Rs. ${fmt(couponRow.priceLimit)} is required.`
-                                : `This coupon is valid for minimum purchase of Rs. ${fmt(couponRow.priceLimit)}`,
-                        );
-                        couponErr.code = "COUPON_INVALID";
-                        throw couponErr;
-                    }
-
-                    resolvedCouponId = couponRow.id;
-                    resolvedCouponType = couponRow.type || couponType || null;
-                    resolvedCouponCategory = couponRow.category || "Promos";
-
-                    // Claim voucher slot upfront while holding the FOR UPDATE row lock
-                    if (
-                        resolvedCouponId &&
-                        ["vouchers", "giveaway"].includes(String(resolvedCouponCategory || "").toLowerCase())
-                    ) {
-                        const incRes = await RetailOrderDao.incrementCouponUsedCountWithTransactionDao(
-                            connection,
-                            resolvedCouponId,
-                        );
-                        if (!incRes || incRes.affectedRows !== 1) {
-                            const couponErr = new Error("The coupon has already reached its maximum number of uses.");
+                    for (let idx = 0; idx < requestedCoupons.length; idx++) {
+                        const reqCoupon = requestedCoupons[idx];
+                        const couponRow = await RetailOrderDao.getCouponForUpdateWithTransactionDao(connection, {
+                            couponId: reqCoupon.couponId,
+                            couponCode: reqCoupon.couponCode,
+                        });
+                        if (!couponRow) {
+                            const couponErr = new Error("Invalid or unavailable coupon.");
                             couponErr.code = "COUPON_INVALID";
                             throw couponErr;
                         }
+
+                        if (seenCouponIds.has(couponRow.id)) {
+                            const couponErr = new Error("Duplicate coupon cannot be applied more than once.");
+                            couponErr.code = "COUPON_INVALID";
+                            throw couponErr;
+                        }
+                        seenCouponIds.add(couponRow.id);
+
+                        const rowCategoryLower = String(couponRow.category || "").trim().toLowerCase();
+                        const isRowSelling = rowCategoryLower === "selling";
+
+                        // Stacking rule: multiple coupons are allowed ONLY when the first coupon is a Selling voucher
+                        if (idx > 0) {
+                            if (!resolvedFirstIsSelling) {
+                                const couponErr = new Error(
+                                    "Additional vouchers or coupons can only be added after applying a Selling voucher first.",
+                                );
+                                couponErr.code = "COUPON_INVALID";
+                                throw couponErr;
+                            }
+                        } else {
+                            resolvedFirstIsSelling = isRowSelling;
+                        }
+
+                        const alreadyUsed = await RetailOrderDao.hasUserUsedCouponWithTransactionDao(
+                            connection,
+                            userId,
+                            couponRow.id,
+                        );
+                        const couponCheck = validateCouponEligibility(couponRow, {
+                            deliveryMethod,
+                            currentDate: new Date(),
+                            alreadyUsed,
+                        });
+                        if (!couponCheck.ok) {
+                            const couponErr = new Error(couponCheck.message);
+                            couponErr.code = "COUPON_INVALID";
+                            throw couponErr;
+                        }
+
+                        const packageOnlyCoupon = isPackageOnlyCoupon(couponRow.applicatedTo);
+                        if (packageOnlyCoupon && !hasPackages) {
+                            const couponErr = new Error("Valid only for orders containing at least one package.");
+                            couponErr.code = "COUPON_INVALID";
+                            throw couponErr;
+                        }
+
+                        const applicableLimitBase = packageOnlyCoupon
+                            ? calculatedPackagesTotal
+                            : calculatedDiscountedItemsTotal;
+
+                        if (
+                            couponRow.checkLimit === 1 &&
+                            couponRow.priceLimit != null &&
+                            applicableLimitBase + 0.01 < Number(couponRow.priceLimit)
+                        ) {
+                            const couponErr = new Error(
+                                packageOnlyCoupon
+                                    ? `This coupon is valid only for packages in your order. A minimum package total of Rs. ${fmt(couponRow.priceLimit)} is required.`
+                                    : `This coupon is valid for minimum purchase of Rs. ${fmt(couponRow.priceLimit)}`,
+                            );
+                            couponErr.code = "COUPON_INVALID";
+                            throw couponErr;
+                        }
+
+                        if (couponCheck.isFreeDeliveryCoupon) {
+                            resolvedAnyFreeDelivery = true;
+                        } else if (couponRow.type === "Percentage") {
+                            const pctVal = (applicableLimitBase * (Number(couponRow.percentage) || 0)) / 100;
+                            const pctCents = Math.round(pctVal * 100);
+                            serverCouponValueCents += pctCents;
+                            remainingOrderCents = Math.max(0, remainingOrderCents - pctCents);
+                            if (packageOnlyCoupon) {
+                                remainingPackageCents = Math.max(0, remainingPackageCents - pctCents);
+                            }
+                        } else if (couponRow.type === "Fixed Amount") {
+                            const rawFix = parseFloat(couponRow.fixDiscount) || 0;
+                            const rawFixCents = Math.round(rawFix * 100);
+                            const applicableRemainingCents = packageOnlyCoupon
+                                ? Math.min(remainingPackageCents, remainingOrderCents)
+                                : remainingOrderCents;
+                            const label = couponCheck.isVoucher ? "voucher" : "coupon";
+                            if (rawFixCents >= applicableRemainingCents) {
+                                const couponErr = new Error(
+                                    packageOnlyCoupon
+                                        ? `Package total must be greater than the ${label} value.`
+                                        : `Order total must be greater than the ${label} value.`,
+                                );
+                                couponErr.code = "COUPON_INVALID";
+                                throw couponErr;
+                            }
+                            serverCouponValueCents += rawFixCents;
+                            remainingOrderCents = Math.max(0, remainingOrderCents - rawFixCents);
+                            if (packageOnlyCoupon) {
+                                remainingPackageCents = Math.max(0, remainingPackageCents - rawFixCents);
+                            }
+                        }
+
+                        resolvedCouponIds.push(couponRow.id);
+                        if (rowCategoryLower === "vouchers") {
+                            hasVoucherCategoryCoupon = true;
+                        }
+                        if (idx === 0) {
+                            resolvedCouponId = couponRow.id;
+                            resolvedCouponType = couponRow.type || reqCoupon.couponType || couponType || null;
+                            resolvedCouponCategory = couponRow.category || "Promos";
+                        }
+
+                        // Claim voucher slot upfront while holding the FOR UPDATE row lock
+                        const shouldIncrementCount =
+                            ["vouchers", "giveaway"].includes(rowCategoryLower) ||
+                            (rowCategoryLower === "selling" && (Number(couponRow.allowCount) || 0) > 0);
+                        if (shouldIncrementCount) {
+                            const incRes = await RetailOrderDao.incrementCouponUsedCountWithTransactionDao(
+                                connection,
+                                couponRow.id,
+                            );
+                            if (!incRes || incRes.affectedRows !== 1) {
+                                const couponErr = new Error("The coupon has already reached its maximum number of uses.");
+                                couponErr.code = "COUPON_INVALID";
+                                throw couponErr;
+                            }
+                        }
+                    }
+
+                    // Keep summed coupon value synced to validated coupons (capped cleanly to prevent drift)
+                    if (serverCouponValueCents > 0) {
+                        const serverTotal = parseFloat((serverCouponValueCents / 100).toFixed(2));
+                        if (Math.abs(serverTotal - finalCouponValue) <= 1.0) {
+                            resolvedCouponValue = finalCouponValue;
+                        } else {
+                            resolvedCouponValue = serverTotal;
+                        }
+                    } else if (resolvedAnyFreeDelivery) {
+                        resolvedCouponValue = 0;
                     }
                 }
 
@@ -1075,9 +1264,9 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     phone1: resolvedPhone1,
                     phonecode2: phoneCode2 || null,
                     phone2: phone2 || null,
-                    isCoupon: isCoupon || false,
+                    isCoupon: hasAppliedCoupons,
                     couponId: resolvedCouponId,
-                    couponValue: finalCouponValue,
+                    couponValue: resolvedCouponValue,
                     couponType: resolvedCouponType,
                     total: parseFloat(calculatedNormalItemsTotal.toFixed(2)),
                     fullTotal: calculatedGrandTotal,
@@ -1123,10 +1312,10 @@ exports.createOrder = asyncHandler(async (req, res) => {
                         ? subscriptionSinglePackagePrice
                         : calculatedGrandTotal;
                 const firstOrderFinancials = {
-                    isCoupon: isCoupon ? 1 : 0,
-                    couponId: isCoupon ? resolvedCouponId : null,
-                    couponType: isCoupon ? resolvedCouponType || null : null,
-                    couponValue: finalCouponValue,
+                    isCoupon: hasAppliedCoupons ? 1 : 0,
+                    couponId: hasAppliedCoupons ? resolvedCouponId : null,
+                    couponType: hasAppliedCoupons ? resolvedCouponType || null : null,
+                    couponValue: resolvedCouponValue,
                     total:
                         isSubscriptionOrder && subscriptionSinglePackagePrice !== null
                             ? subscriptionSinglePackagePrice
@@ -1212,7 +1401,11 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     const totalOrderCount = targetDates.length;
                     const firstScheduleDate = targetDates[0];
                     const lastScheduleDate = targetDates[targetDates.length - 1];
-                    const remainingOrderCount = Math.max(0, totalOrderCount - 1);
+                    const firstIsConfirmed = shouldAutoConfirm(firstScheduleDate);
+                    const remainingOrderCount =
+                        firstIsConfirmed === 1
+                            ? Math.max(0, totalOrderCount - 1)
+                            : totalOrderCount;
 
                     const clientIsPaid = serverVerifiedIsPaid;
                     const rowCreditPaid =
@@ -1223,8 +1416,6 @@ exports.createOrder = asyncHandler(async (req, res) => {
                         ? Math.max(0, parseFloat((processOrderBaseTotal - rowCreditPaid).toFixed(2)))
                         : 0;
                     const rowAmount = clientIsPaid === 1 ? processOrderBaseTotal : 0;
-
-                    const firstIsConfirmed = shouldAutoConfirm(firstScheduleDate);
                     const proc = await RetailOrderDao.createProcessOrderWithTransactionDao(connection, {
                         orderId,
                         paymentMethod: paymentMethod || "Card",
@@ -1263,6 +1454,10 @@ exports.createOrder = asyncHandler(async (req, res) => {
                         allocatedAmount: isSubscriptionOrder ? calculatedGrandTotal : null,
                         usedallocated: subUsedAllocated,
                         packPrice:
+                            isSubscriptionOrder && subscriptionMainPackagePrice !== null
+                                ? subscriptionMainPackagePrice
+                                : null,
+                        allPackPrice:
                             isSubscriptionOrder && subscriptionSinglePackagePrice !== null
                                 ? subscriptionSinglePackagePrice
                                 : null,
@@ -1303,6 +1498,15 @@ exports.createOrder = asyncHandler(async (req, res) => {
                     // ── 5d. Save all order items ──────────────────────────────
                     await RetailOrderDao.saveOrderItemsWithTransactionDao(
                         connection, orderId, primaryProcessOrderId, cartItems
+                    );
+                }
+
+                // ── 5d-3. Record all applied coupon IDs in ordercoupon table ─
+                if (primaryProcessOrderId && resolvedCouponIds.length > 0) {
+                    await RetailOrderDao.saveOrderCouponsWithTransactionDao(
+                        connection,
+                        primaryProcessOrderId,
+                        resolvedCouponIds,
                     );
                 }
 
@@ -1401,21 +1605,31 @@ exports.createOrder = asyncHandler(async (req, res) => {
 
                     // ── Giveaway Voucher Email Dispatch (best-effort, after commit) ──
                     console.log(
-                        `🎁 [createOrder Giveaway] Check: orderId=${orderId}, isCoupon=${Boolean(isCoupon)}, ` +
+                        `🎁 [createOrder Giveaway] Check: orderId=${orderId}, isCoupon=${Boolean(hasAppliedCoupons)}, ` +
                         `couponId=${resolvedCouponId || "none"}, couponCode=${couponCode || "none"}, ` +
-                        `resolvedCategory=${resolvedCouponCategory || "none"}`
+                        `resolvedCategory=${resolvedCouponCategory || "none"}, hasVoucher=${hasVoucherCategoryCoupon}`
                     );
                     if (
-                        isCoupon &&
-                        String(resolvedCouponCategory || "").toLowerCase() === "vouchers"
+                        hasAppliedCoupons &&
+                        (String(resolvedCouponCategory || "").toLowerCase() === "vouchers" || hasVoucherCategoryCoupon)
                     ) {
                         (async () => {
                             try {
-                                const availableVouchers = await RetailOrderDao.getAvailableGiveawayVouchersDao();
+                                const rawVouchers = await RetailOrderDao.getAvailableGiveawayVouchersDao();
+                                const nowColombo = dayjs().tz(TZ);
+                                const availableVouchers = (Array.isArray(rawVouchers) ? rawVouchers : []).filter((v) => {
+                                    const st = String(v.status || "").trim().toLowerCase();
+                                    if (st !== "enabled" && st !== "active") return false;
+                                    const start = toColombo(v.startDate)?.startOf("day") || null;
+                                    const end = toColombo(v.endDate)?.endOf("day") || null;
+                                    if (start && nowColombo.isBefore(start)) return false;
+                                    if (end && nowColombo.isAfter(end)) return false;
+                                    return true;
+                                });
                                 console.log(
-                                    `🎁 [createOrder Giveaway] Available Giveaway vouchers (usedCount=0, isSended=0): ${Array.isArray(availableVouchers) ? availableVouchers.length : 0}`
+                                    `🎁 [createOrder Giveaway] Available Giveaway vouchers (enabled, valid, usedCount=0, isSended=0): ${availableVouchers.length}`
                                 );
-                                if (!Array.isArray(availableVouchers) || availableVouchers.length === 0) {
+                                if (availableVouchers.length === 0) {
                                     return;
                                 }
 
@@ -1603,6 +1817,31 @@ const getColomboDatePlus = (days) => {
  *
  * Add ?exact=1&sheduleDate=YYYY-MM-DD to fetch one specific day for both types.
  */
+exports.checkConfirmedSubscriptionOnDate = asyncHandler(async (req, res) => {
+    const userId = req.user?.id || req.user?.userId;
+    const scheduleDate = String(
+        req.query.sheduleDate || req.query.scheduleDate || "",
+    ).trim();
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(scheduleDate)) {
+        return res.status(400).json({
+            status: false,
+            message: "Valid sheduleDate (YYYY-MM-DD) is required",
+            hasConfirmedSubscription: false,
+        });
+    }
+
+    const result = await RetailOrderDao.checkConfirmedSubscriptionOnDateDao(
+        userId,
+        scheduleDate,
+    );
+
+    return res.status(200).json({
+        status: true,
+        ...result,
+    });
+});
+
 exports.getOrdersForSheduleDateEndpoint = asyncHandler(async (req, res) => {
     const userId = req.user?.id || req.user?.userId;
 
@@ -1621,8 +1860,10 @@ exports.getOrdersForSheduleDateEndpoint = asyncHandler(async (req, res) => {
     const isWholesale =
         String(buyerType || "").trim().toLowerCase() === "wholesale";
 
-    const alaCarteGap = 2;
-    const packageGap = isWholesale ? 2 : 3;
+    const nowColombo = dayjs().tz(TZ);
+    const isAfterCutoff = nowColombo.hour() >= 18;
+    const alaCarteGap = isAfterCutoff ? 3 : 2;
+    const packageGap = (isWholesale ? 2 : 3) + (isAfterCutoff ? 1 : 0);
 
     // The client date is ignored unless exact=1 is sent
     const explicitDate = req.query.sheduleDate || req.params.sheduleDate;

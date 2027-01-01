@@ -15,6 +15,47 @@ const getOrCreateCart = async (userId, buyerType = "Retail") => {
 };
 
 /**
+ * Helper to remove Add-on packages from cartpackage when they are no longer
+ * linked to any active/enabled Main package currently in the cart.
+ */
+const pruneOrphanedAddOnPackages = async (cartId, packages) => {
+  const pkgList = Array.isArray(packages) ? packages : [];
+  const activeMainPackageIds = pkgList
+    .filter(
+      (pkg) =>
+        String(pkg.useOfPack || "Main") !== "Add-on" &&
+        pkg.status === "Enabled" &&
+        Number(pkg.isValid) === 1,
+    )
+    .map((pkg) => pkg.packageId);
+
+  const addOnsByMainId = await productDao.getAddOnsForPackagesDao(activeMainPackageIds);
+  const validLinkedAddOnIds = new Set();
+  Object.values(addOnsByMainId || {}).forEach((list) => {
+    (list || []).forEach((ao) => validLinkedAddOnIds.add(Number(ao.id)));
+  });
+
+  const orphanedAddOnIds = pkgList
+    .filter(
+      (pkg) =>
+        String(pkg.useOfPack || "Main") === "Add-on" &&
+        !validLinkedAddOnIds.has(Number(pkg.packageId)),
+    )
+    .map((pkg) => Number(pkg.packageId));
+
+  if (orphanedAddOnIds.length > 0) {
+    await cartDao.removePackagesFromCartDao(cartId, orphanedAddOnIds);
+  }
+
+  const orphanedSet = new Set(orphanedAddOnIds);
+  const remainingPackages = pkgList.filter(
+    (pkg) => !orphanedSet.has(Number(pkg.packageId)),
+  );
+
+  return { remainingPackages, addOnsByMainId };
+};
+
+/**
  * GET /api/cart/user-cart
  * Retrieves current active cart from DB for authenticated user
  */
@@ -44,13 +85,21 @@ exports.getUserCart = asyncHandler(async (req, res) => {
   }
 
   const products = await cartDao.getCartProductsDao(cart.id);
-  const packages = buyerType.toLowerCase() === "wholesale" ? [] : await cartDao.getCartPackagesDao(cart.id);
+  const rawPackages = buyerType.toLowerCase() === "wholesale" ? [] : await cartDao.getCartPackagesDao(cart.id);
 
-  // Format packages to include totalItems
+  // Prune add-ons whose Main package was removed or disabled, and fetch linked active add-ons
+  const { remainingPackages: packages, addOnsByMainId } =
+    buyerType.toLowerCase() === "wholesale"
+      ? { remainingPackages: [], addOnsByMainId: {} }
+      : await pruneOrphanedAddOnPackages(cart.id, rawPackages);
+
+  // Format packages to include totalItems, useOfPack, and linked addOnPacks
   const formattedPackages = await Promise.all(
     packages.map(async (pkg) => {
       const items = await productDao.getAllPackageItemsDao(pkg.packageId);
       const totalItems = items.reduce((sum, item) => sum + (item.quantity || 1), 0);
+      const useOfPack = pkg.useOfPack || "Main";
+      const isUnavailable = pkg.status !== "Enabled" || Number(pkg.isValid) !== 1;
       return {
         id: pkg.packageId,
         name: pkg.name,
@@ -58,9 +107,14 @@ exports.getUserCart = asyncHandler(async (req, res) => {
         price: parseFloat(pkg.price) || 0,
         quantity: pkg.quantity,
         totalItems: totalItems || 1,
-        isUnavailable: pkg.status !== "Enabled" || pkg.isValid !== 1,
+        isUnavailable,
         packageType: pkg.packageType || null,
+        useOfPack,
         endDate: pkg.endDate || null,
+        addOnPacks:
+          useOfPack === "Main" && !isUnavailable
+            ? addOnsByMainId[Number(pkg.packageId)] || []
+            : [],
       };
     })
   );
@@ -240,6 +294,12 @@ exports.removeCartPackage = asyncHandler(async (req, res) => {
   }
 
   await cartDao.removePackageFromUserCartsDao(userId, packageId);
+
+  const cart = await cartDao.getCartByUserIdDao(userId);
+  if (cart) {
+    const remaining = await cartDao.getCartPackagesDao(cart.id);
+    await pruneOrphanedAddOnPackages(cart.id, remaining);
+  }
 
   return res.status(200).json({
     status: true,

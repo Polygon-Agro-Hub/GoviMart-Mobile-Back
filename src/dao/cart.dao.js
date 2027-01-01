@@ -82,6 +82,7 @@ exports.getCartPackagesDao = (cartId) => {
         mp.status,
         mp.isValid,
         mp.packageType,
+        mp.useOfPack,
         DATE_FORMAT(mp.endDate, '%Y-%m-%d') AS endDate
       FROM cartpackage cp
       JOIN marketplacepackages mp ON cp.packageId = mp.id
@@ -196,6 +197,29 @@ exports.removePackageFromCartDao = (cartId, packageId) => {
   return new Promise((resolve, reject) => {
     const sql = `DELETE FROM cartpackage WHERE cartId = ? AND packageId = ?`;
     db.collectionofficer.query(sql, [cartId, packageId], (err, results) => {
+      if (err) return reject(err);
+      resolve(results);
+    });
+  });
+};
+
+/**
+ * Remove multiple package items from a cart
+ */
+exports.removePackagesFromCartDao = (cartId, packageIds) => {
+  return new Promise((resolve, reject) => {
+    const cleanIds = [
+      ...new Set(
+        (Array.isArray(packageIds) ? packageIds : [])
+          .map((id) => Number(id))
+          .filter((id) => Number.isInteger(id) && id > 0),
+      ),
+    ];
+    if (!cartId || cleanIds.length === 0) {
+      return resolve({ affectedRows: 0 });
+    }
+    const sql = `DELETE FROM cartpackage WHERE cartId = ? AND packageId IN (?)`;
+    db.collectionofficer.query(sql, [cartId, cleanIds], (err, results) => {
       if (err) return reject(err);
       resolve(results);
     });

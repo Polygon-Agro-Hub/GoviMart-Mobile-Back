@@ -1,5 +1,5 @@
 const { PutObjectCommand } = require("@aws-sdk/client-s3");
-const { v4: uuidv4 } = require("uuid");
+const { randomUUID: uuidv4 } = require("crypto");
 const convert = require("heic-convert");
 const r2Client = require("./r2client");
 
